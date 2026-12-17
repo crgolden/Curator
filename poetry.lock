@@ -2302,14 +2302,14 @@ files = [
 
 [[package]]
 name = "psycopg-pool"
-version = "3.3.3"
+version = "3.3.4"
 description = "Connection Pool for Psycopg"
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "psycopg_pool-3.3.3-py3-none-any.whl", hash = "sha256:9b9cd6a4fcec47a410f7e82d408540e7f77b478509e91b44c1a5457a13e5ff37"},
-    {file = "psycopg_pool-3.3.3.tar.gz", hash = "sha256:df87b5d9d0ad7db37f6cdad4fa8ce113d250f5997f6db38e9a99192fb67f9e1d"},
+    {file = "psycopg_pool-3.3.4-py3-none-any.whl", hash = "sha256:be97c68ac0bf7c9eb95cd9640a5844e0eff3c5151df8805894d8873f30a8cecd"},
+    {file = "psycopg_pool-3.3.4.tar.gz", hash = "sha256:ef1db57fb80c10f7a9bd378fc076a528daf16c1bc6175ca2dedf938ccf05b01f"},
 ]
 
 [package.dependencies]
@@ -3134,4 +3134,4 @@ dev = ["httpx2", "mypy", "pytest", "pytest-asyncio", "pytest-cov", "pytest-xdist
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.15,<4.0"
-content-hash = "28f24f5413c4239ef2c5a6212fd57d685e39f3463b723674e3f3b2af6766e199"
+content-hash = "1d2bdab2b658195cff84005aa29c7f8bb82f1c8c1a945a2270cea641ffc86ae5"
