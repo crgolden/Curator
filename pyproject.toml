@@ -13,7 +13,7 @@ dependencies = [
     "joserfc",
     "cryptography",
     "psycopg[binary]>=3.3.9,<4.0.0",
-    "psycopg-pool>=3.3.3,<4.0.0",
+    "psycopg-pool>=3.3.4,<4.0.0",
     "certifi>=2026.11.20",
     "httpx>=0.29.0",
     "tenacity>=9.2.1,<10.0.0",
