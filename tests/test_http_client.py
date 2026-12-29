@@ -1,5 +1,3 @@
-"""Tests for the process-wide shared TLS context."""
-
 from __future__ import annotations
 
 import ssl
@@ -14,8 +12,6 @@ def test_returns_the_same_context_on_every_call() -> None:
 
 
 def test_verifies_certificates_like_an_unconfigured_client() -> None:
-    """The whole point is to change when the CA bundle is read, never what is trusted -- a context that
-    skipped verification would make every outbound PSN/RAWG/OpenCritic call trust any certificate."""
     context = shared_ssl_context()
 
     assert context.verify_mode == ssl.CERT_REQUIRED

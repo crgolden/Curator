@@ -1,26 +1,24 @@
 from __future__ import annotations
 
-from typing import Annotated
+from http import HTTPStatus
+from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from curator.deps import PREFERENCE_NOT_LINKED_DETAIL, require_bearer
 from curator.library.repository import LibraryRepository
-from curator.openapi_responses import BEARER_ERROR_RESPONSES, NOT_FOUND_RESPONSE
+from curator.openapi_responses import NOT_FOUND_RESPONSES
 from curator.persistence.repository import LinkRecord, Repository
 from curator.token_validation import TokenClaims
 
-router = APIRouter(tags=["preferences"])
+PREFERENCES_TAG: Final = "preferences"
+ME_PSN_PREFERENCES_PATH: Final = "/me/psn-preferences"
+
+router = APIRouter(tags=[PREFERENCES_TAG])
 
 
 class PsnPreferences(BaseModel):
-    """The caller's PSN capability opt-in flags: four harvest categories and two write categories.
-
-    The write flags default to ``False`` so an existing client that omits them cannot silently enable a
-    state-changing capability on PSN.
-    """
-
     harvest_trophies: bool
     harvest_identity: bool
     harvest_presence: bool
@@ -29,7 +27,7 @@ class PsnPreferences(BaseModel):
     allow_chat_writes: bool = False
 
 
-@router.get("/me/psn-preferences", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.get(ME_PSN_PREFERENCES_PATH, responses=NOT_FOUND_RESPONSES)
 async def get_psn_preferences(
     request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> PsnPreferences:
@@ -40,11 +38,11 @@ async def get_psn_preferences(
     repository: Repository = request.app.state.repository
     link = await repository.get_link(claims.sub)
     if link is None:
-        raise HTTPException(status_code=404, detail=PREFERENCE_NOT_LINKED_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=PREFERENCE_NOT_LINKED_DETAIL)
     return _response(link)
 
 
-@router.put("/me/psn-preferences", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.put(ME_PSN_PREFERENCES_PATH, responses=NOT_FOUND_RESPONSES)
 async def set_psn_preferences(
     body: PsnPreferences,
     request: Request,
@@ -57,7 +55,7 @@ async def set_psn_preferences(
     repository: Repository = request.app.state.repository
     link = await repository.get_link(claims.sub)
     if link is None:
-        raise HTTPException(status_code=404, detail=PREFERENCE_NOT_LINKED_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=PREFERENCE_NOT_LINKED_DETAIL)
 
     await repository.set_psn_preferences(
         claims.sub,

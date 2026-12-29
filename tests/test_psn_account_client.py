@@ -1,9 +1,3 @@
-"""Tests for AccountClient, using a hand-written fake session (no network, no credentials).
-
-Ported from ``psnpy``'s ``test_client.py``, split out to the account-identity subset of that file's
-assertions (the rest moved to ``test_psn_library_client.py``/``test_psn_catalog_client.py``).
-"""
-
 from __future__ import annotations
 
 import base64
@@ -30,8 +24,9 @@ from curator.psn.account_client import (
     Account,
     AccountClient,
     _primary_email,
+    _region_from_npid,
 )
-from test_values import lowercase_token, new_account_id, new_email_address, new_online_id
+from curator.testing.generated import lowercase_token, new_account_id, new_email_address, new_online_id
 
 
 class FakeResponse:
@@ -47,13 +42,10 @@ def _npid(decoded: str) -> str:
 
 
 def _npid_for_region(alpha_2: str) -> str:
-    """An npId whose decoded form ends in ``.<alpha_2>``, the shape ``_region_from_npid`` reads."""
     return _npid(f"{lowercase_token()}@{lowercase_token(2)}.{alpha_2.lower()}")
 
 
 class FakeSession:
-    """Stands in for a ``curator.psn.session.PsnSession`` instance, answering by exact URL."""
-
     def __init__(self, *, account_id=None, online_id=None, npid=None, account_body=None):
         self._account_id = account_id or new_account_id()
         self._online_id = online_id or new_online_id()
@@ -91,6 +83,10 @@ async def test_whoami_region_none_when_unresolved():
     client = AccountClient(FakeSession(npid=_npid(lowercase_token())))
 
     assert (await client.whoami()).region is None
+
+
+def test_an_account_with_no_np_id_has_no_region():
+    assert _region_from_npid(None) is None
 
 
 def test_primary_email_prefers_main_address():

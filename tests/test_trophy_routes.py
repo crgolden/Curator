@@ -1,8 +1,6 @@
-"""Tests for GET /trophies/* -- create_app wired with a hand-written fake trophy_client_factory (the same
-DI-seam style as test_routes.py's FakeAgentFactory), so no real PSN/Redis calls happen.
-"""
-
 from __future__ import annotations
+
+from http import HTTPStatus
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,6 +10,7 @@ from curator import trophy_routes
 from curator.app import create_app
 from curator.audit.repository import ACTION_TROPHY_FETCH, OUTCOME_COMPLETED, OUTCOME_FAILED
 from curator.deps import HARVEST_TROPHIES, PREFERENCE_NOT_LINKED_DETAIL, preference_disabled_detail
+from curator.openapi_responses import error_detail
 from curator.persistence.crypto import TokenCrypto
 from curator.psn.errors import PsnAuthError
 from curator.psn.models import (
@@ -23,21 +22,8 @@ from curator.psn.models import (
     TrophySummary,
     TrophyTitle,
 )
-from curator.psn.title_platform import PS5
-from curator.trophy_routes import (
-    GROUP_PARAM,
-    LIMIT_PARAM,
-    PLATFORM_PARAM,
-    TitleTrophiesResponse,
-    TrophyCountsResponse,
-    TrophyDetailResponse,
-    TrophyGroupsResponse,
-    TrophySummaryResponse,
-    TrophyTitleResponse,
-    TrophyTitlesResponse,
-)
-from test_routes import FakeRepository, FakeTokenValidator, _bearer, _claims, _make_settings, _path, _seed_link
-from test_values import (
+from curator.psn.title_platform import ConsolePlatform
+from curator.testing.generated import (
     lowercase_token,
     new_account_id,
     new_email_address,
@@ -54,6 +40,19 @@ from test_values import (
     new_trophy_group_id,
     new_utc_instant,
 )
+from curator.trophy_routes import (
+    GROUP_PARAM,
+    LIMIT_PARAM,
+    PLATFORM_PARAM,
+    TitleTrophiesResponse,
+    TrophyCountsResponse,
+    TrophyDetailResponse,
+    TrophyGroupsResponse,
+    TrophySummaryResponse,
+    TrophyTitleResponse,
+    TrophyTitlesResponse,
+)
+from test_routes import FakeRepository, FakeTokenValidator, _bearer, _claims, _make_settings, _path, _seed_link
 
 
 def _new_counts() -> TrophyCounts:
@@ -69,7 +68,7 @@ def _new_title() -> TrophyTitle:
     return TrophyTitle(
         name=new_game_title(),
         np_communication_id=new_np_communication_id(),
-        platforms=(PS5,),
+        platforms=(ConsolePlatform.PS5,),
         progress=new_percent_completed(),
         earned=_new_counts(),
         defined=_new_counts(),
@@ -78,8 +77,6 @@ def _new_title() -> TrophyTitle:
 
 
 class FakeTrophyClient:
-    """Stands in for TrophyClient/CachedTrophyClient: canned results, or raises PsnAuthError when armed."""
-
     def __init__(self, *, raise_auth_error=False, titles=None):
         self.raise_auth_error = raise_auth_error
         self.summary = TrophySummary(
@@ -101,7 +98,7 @@ class FakeTrophyClient:
         )
         self.groups = TrophyGroups(
             title_name=new_game_title(),
-            platforms=(PS5,),
+            platforms=(ConsolePlatform.PS5,),
             progress=new_percent_completed(),
             defined=_new_counts(),
             earned=_new_counts(),
@@ -118,7 +115,7 @@ class FakeTrophyClient:
         self._raise_when_armed()
         return self.summary
 
-    async def trophy_titles(self, online_id=None, account_id=None, limit=100):
+    async def trophy_titles(self, online_id=None, account_id=None, limit=None):
         self._raise_when_armed()
         return self.titles
 
@@ -134,14 +131,12 @@ class FakeTrophyClient:
         self.trophy_groups_calls.append((np_communication_id, platform))
         return self.groups
 
-    async def title_stats(self, online_id=None, account_id=None, limit=200):
+    async def title_stats(self, online_id=None, account_id=None, limit=None):
         self._raise_when_armed()
         return [TitleStat(title_id=new_ps4_title_id(), name=new_game_title(), play_count=new_small_count())]
 
 
 class FakeTrophyClientFactory:
-    """Records every ``sub`` requested; raises ``RuntimeError`` for any ``sub`` not explicitly linked."""
-
     def __init__(self):
         self.linked: dict[str, FakeTrophyClient] = {}
         self.calls: list[str] = []
@@ -176,7 +171,6 @@ def _build(caller: _Caller, trophy_client_factory=None, repository=None):
 
 
 def _build_linked(caller: _Caller, trophy_client_factory=None):
-    """Build an app whose caller has a PSN link with ``harvest_trophies`` enabled."""
     repository = FakeRepository()
     crypto = TokenCrypto(TokenCrypto.generate_key())
     _seed_link(repository, crypto, caller.sub, harvest_trophies=True)
@@ -218,8 +212,8 @@ def test_trophy_summary_no_link_is_404():
 
     response = client.get(_summary_path(client), headers=_bearer(caller.token))
 
-    assert response.status_code == 404
-    assert response.json()["detail"] == PREFERENCE_NOT_LINKED_DETAIL
+    assert response.status_code == HTTPStatus.NOT_FOUND
+    assert error_detail(response.json()) == PREFERENCE_NOT_LINKED_DETAIL
 
 
 def test_trophy_summary_happy_path():
@@ -230,7 +224,7 @@ def test_trophy_summary_happy_path():
 
     response = client.get(_summary_path(client), headers=_bearer(caller.token))
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     summary = fake_client.summary
     assert TrophySummaryResponse.model_validate(response.json()) == TrophySummaryResponse(
         level=summary.level,
@@ -250,7 +244,7 @@ def test_trophy_summary_psn_auth_error_is_401():
 
     response = client.get(_summary_path(client), headers=_bearer(caller.token))
 
-    assert response.status_code == 401
+    assert response.status_code == HTTPStatus.UNAUTHORIZED
     assert client.app.state.audit_repository.outcomes == [(ACTION_TROPHY_FETCH, OUTCOME_FAILED)]
 
 
@@ -274,8 +268,8 @@ def test_trophy_summary_harvest_trophies_disabled_is_403():
 
     response = client.get(_summary_path(client), headers=_bearer(caller.token))
 
-    assert response.status_code == 403
-    assert response.json()["detail"] == preference_disabled_detail(HARVEST_TROPHIES)
+    assert response.status_code == HTTPStatus.FORBIDDEN
+    assert error_detail(response.json()) == preference_disabled_detail(HARVEST_TROPHIES)
 
 
 def test_trophy_titles_happy_path():
@@ -290,7 +284,7 @@ def test_trophy_titles_happy_path():
         headers=_bearer(caller.token),
     )
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     assert TrophyTitlesResponse.model_validate(response.json()) == TrophyTitlesResponse(
         titles=[
             TrophyTitleResponse(
@@ -312,8 +306,8 @@ def test_trophy_titles_harvest_trophies_disabled_is_403():
 
     response = client.get(_path(client, trophy_routes.get_trophy_titles), headers=_bearer(caller.token))
 
-    assert response.status_code == 403
-    assert response.json()["detail"] == preference_disabled_detail(HARVEST_TROPHIES)
+    assert response.status_code == HTTPStatus.FORBIDDEN
+    assert error_detail(response.json()) == preference_disabled_detail(HARVEST_TROPHIES)
 
 
 def test_title_trophies_requires_platform_query_param():
@@ -322,7 +316,7 @@ def test_title_trophies_requires_platform_query_param():
 
     response = client.get(_title_trophies_path(client, new_np_communication_id()), headers=_bearer(caller.token))
 
-    assert response.status_code == 422
+    assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
 
 
 def test_title_trophies_happy_path():
@@ -334,11 +328,11 @@ def test_title_trophies_happy_path():
 
     response = client.get(
         _title_trophies_path(client, np_communication_id),
-        params={PLATFORM_PARAM: PS5, GROUP_PARAM: group},
+        params={PLATFORM_PARAM: ConsolePlatform.PS5, GROUP_PARAM: group},
         headers=_bearer(caller.token),
     )
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     trophy = fake_client.trophy
     assert TitleTrophiesResponse.model_validate(response.json()) == TitleTrophiesResponse(
         trophies=[
@@ -356,7 +350,7 @@ def test_title_trophies_happy_path():
             )
         ]
     )
-    assert fake_client.title_trophies_calls == [(np_communication_id, PS5, group)]
+    assert fake_client.title_trophies_calls == [(np_communication_id, ConsolePlatform.PS5, group)]
 
 
 def test_title_trophies_harvest_trophies_disabled_is_403():
@@ -365,12 +359,12 @@ def test_title_trophies_harvest_trophies_disabled_is_403():
 
     response = client.get(
         _title_trophies_path(client, new_np_communication_id()),
-        params={PLATFORM_PARAM: PS5},
+        params={PLATFORM_PARAM: ConsolePlatform.PS5},
         headers=_bearer(caller.token),
     )
 
-    assert response.status_code == 403
-    assert response.json()["detail"] == preference_disabled_detail(HARVEST_TROPHIES)
+    assert response.status_code == HTTPStatus.FORBIDDEN
+    assert error_detail(response.json()) == preference_disabled_detail(HARVEST_TROPHIES)
 
 
 def test_trophy_groups_happy_path():
@@ -380,10 +374,12 @@ def test_trophy_groups_happy_path():
     np_communication_id = new_np_communication_id()
 
     response = client.get(
-        _groups_path(client, np_communication_id), params={PLATFORM_PARAM: PS5}, headers=_bearer(caller.token)
+        _groups_path(client, np_communication_id),
+        params={PLATFORM_PARAM: ConsolePlatform.PS5},
+        headers=_bearer(caller.token),
     )
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     groups = fake_client.groups
     assert TrophyGroupsResponse.model_validate(response.json()) == TrophyGroupsResponse(
         title_name=groups.title_name,
@@ -394,7 +390,7 @@ def test_trophy_groups_happy_path():
         groups=[],
         last_updated=None,
     )
-    assert fake_client.trophy_groups_calls == [(np_communication_id, PS5)]
+    assert fake_client.trophy_groups_calls == [(np_communication_id, ConsolePlatform.PS5)]
 
 
 def test_trophy_groups_no_link_is_404():
@@ -402,11 +398,13 @@ def test_trophy_groups_no_link_is_404():
     client, _ = _build(caller)
 
     response = client.get(
-        _groups_path(client, new_np_communication_id()), params={PLATFORM_PARAM: PS5}, headers=_bearer(caller.token)
+        _groups_path(client, new_np_communication_id()),
+        params={PLATFORM_PARAM: ConsolePlatform.PS5},
+        headers=_bearer(caller.token),
     )
 
-    assert response.status_code == 404
-    assert response.json()["detail"] == PREFERENCE_NOT_LINKED_DETAIL
+    assert response.status_code == HTTPStatus.NOT_FOUND
+    assert error_detail(response.json()) == PREFERENCE_NOT_LINKED_DETAIL
 
 
 def test_trophy_groups_harvest_trophies_disabled_is_403():
@@ -414,8 +412,10 @@ def test_trophy_groups_harvest_trophies_disabled_is_403():
     client, _ = _build_with_trophies_disabled(caller)
 
     response = client.get(
-        _groups_path(client, new_np_communication_id()), params={PLATFORM_PARAM: PS5}, headers=_bearer(caller.token)
+        _groups_path(client, new_np_communication_id()),
+        params={PLATFORM_PARAM: ConsolePlatform.PS5},
+        headers=_bearer(caller.token),
     )
 
-    assert response.status_code == 403
-    assert response.json()["detail"] == preference_disabled_detail(HARVEST_TROPHIES)
+    assert response.status_code == HTTPStatus.FORBIDDEN
+    assert error_detail(response.json()) == preference_disabled_detail(HARVEST_TROPHIES)

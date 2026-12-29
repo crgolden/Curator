@@ -1,10 +1,7 @@
-"""Tests for GET /public/collections/{share_slug} -- the one anonymous, unauthenticated route in this
-API. No Authorization header is ever sent in these tests; that omission is the point.
-"""
-
 from __future__ import annotations
 
 from dataclasses import replace
+from http import HTTPStatus
 
 from fastapi.testclient import TestClient
 
@@ -20,8 +17,7 @@ from curator.collections.repository import (
 )
 from curator.persistence.crypto import TokenCrypto
 from curator.public_collections_routes import PublicCollectionResponse
-from test_routes import FakeAgentFactory, FakeRepository, FakeTokenValidator, _make_settings, _path
-from test_values import (
+from curator.testing.generated import (
     new_console_id,
     new_cover_image_url,
     new_definition_id,
@@ -30,8 +26,12 @@ from test_values import (
     new_genre_name,
     new_identity_sub,
     new_percent_completed,
+    new_psn_rating,
+    new_review_score,
     new_share_slug,
+    new_small_count,
 )
+from test_routes import FakeAgentFactory, FakeRepository, FakeTokenValidator, _make_settings, _path
 
 
 class FakeCollectionsRepository:
@@ -72,14 +72,14 @@ def _definition(**overrides):
 def _item():
     return CollectionItem(
         game_id=new_game_id(),
-        rank=1,
+        rank=new_small_count(),
         title=new_game_title(),
         franchise=None,
         genre=new_genre_name(),
         aaa_tier=new_genre_name(),
-        critical_score=95.0,
-        oc_score=90.0,
-        psn_rating=4.8,
+        critical_score=new_review_score(),
+        oc_score=new_review_score(),
+        psn_rating=new_psn_rating(),
         cover_image_url=new_cover_image_url(),
         owner_has_access=True,
     )
@@ -110,7 +110,7 @@ def test_returns_a_public_collection_with_no_auth_header_at_all():
 
     response = _get(client, definition.share_slug)
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     body = PublicCollectionResponse.model_validate(response.json())
     assert body.definition_id == definition.definition_id
     assert body.name == definition.name
@@ -124,7 +124,7 @@ def test_returns_an_unlisted_collection_too():
 
     response = _get(client, definition.share_slug)
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     assert PublicCollectionResponse.model_validate(response.json()).visibility == VISIBILITY_UNLISTED
 
 
@@ -134,7 +134,7 @@ def test_a_private_collections_slug_404s_exactly_like_an_unknown_one():
 
     response = _get(client, definition.share_slug)
 
-    assert response.status_code == 404
+    assert response.status_code == HTTPStatus.NOT_FOUND
 
 
 def test_unknown_slug_404s():
@@ -142,7 +142,7 @@ def test_unknown_slug_404s():
 
     response = _get(client, new_share_slug())
 
-    assert response.status_code == 404
+    assert response.status_code == HTTPStatus.NOT_FOUND
 
 
 def test_response_omits_authoring_fields_an_anonymous_viewer_should_not_see():
@@ -154,7 +154,7 @@ def test_response_omits_authoring_fields_an_anonymous_viewer_should_not_see():
 
     response = _get(client, definition.share_slug)
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     assert console_id not in response.text
     assert genre not in response.text
     assert set(response.json()) == set(PublicCollectionResponse.model_fields)

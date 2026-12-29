@@ -1,29 +1,53 @@
-"""Data-access layer over ``user_enrichment_keys`` -- a user's optionally-provided, encrypted RAWG/
-OpenCritic API keys (see ``db/migrations/0004_user_enrichment_keys.sql``).
-
-Stores and returns ciphertext only; it never encrypts or decrypts.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Final
 
 from psycopg_pool import AsyncConnectionPool
+
+GET_KEY_STATUS_SQL: Final = (
+    "SELECT rawg_api_key_enc, opencritic_api_key_enc, rawg_added_at, opencritic_added_at, "
+    "rawg_key_rejected_at, opencritic_key_rejected_at "
+    "FROM user_enrichment_keys WHERE identity_sub = %s"
+)
+GET_KEY_MATERIAL_SQL: Final = (
+    "SELECT rawg_api_key_enc, opencritic_api_key_enc FROM user_enrichment_keys WHERE identity_sub = %s"
+)
+CLEARS_RAWG_REJECTION: Final = "rawg_key_rejected_at = NULL"
+CLEARS_OPENCRITIC_REJECTION: Final = "opencritic_key_rejected_at = NULL"
+UPSERT_RAWG_KEY_SQL: Final = (
+    "INSERT INTO user_enrichment_keys (identity_sub, rawg_api_key_enc, rawg_added_at) "
+    "VALUES (%s, %s, now()) "
+    "ON CONFLICT (identity_sub) DO UPDATE SET "
+    "rawg_api_key_enc = EXCLUDED.rawg_api_key_enc, rawg_added_at = now(), "
+    f"{CLEARS_RAWG_REJECTION}, updated_at = now()"
+)
+UPSERT_OPENCRITIC_KEY_SQL: Final = (
+    "INSERT INTO user_enrichment_keys (identity_sub, opencritic_api_key_enc, opencritic_added_at) "
+    "VALUES (%s, %s, now()) "
+    "ON CONFLICT (identity_sub) DO UPDATE SET "
+    "opencritic_api_key_enc = EXCLUDED.opencritic_api_key_enc, opencritic_added_at = now(), "
+    f"{CLEARS_OPENCRITIC_REJECTION}, updated_at = now()"
+)
+MARK_RAWG_KEY_REJECTED_SQL: Final = (
+    "UPDATE user_enrichment_keys SET rawg_key_rejected_at = now() WHERE identity_sub = %s"
+)
+MARK_OPENCRITIC_KEY_REJECTED_SQL: Final = (
+    "UPDATE user_enrichment_keys SET opencritic_key_rejected_at = now() WHERE identity_sub = %s"
+)
+DELETE_RAWG_KEY_SQL: Final = (
+    "UPDATE user_enrichment_keys SET rawg_api_key_enc = NULL, rawg_added_at = NULL, "
+    "updated_at = now() WHERE identity_sub = %s"
+)
+DELETE_OPENCRITIC_KEY_SQL: Final = (
+    "UPDATE user_enrichment_keys SET opencritic_api_key_enc = NULL, opencritic_added_at = NULL, "
+    "updated_at = now() WHERE identity_sub = %s"
+)
 
 
 @dataclass(frozen=True, slots=True)
 class EnrichmentKeyStatus:
-    """Boolean/metadata-only view of a user's configured enrichment keys -- never the encrypted bytes.
-
-    :param rawg_key_rejected_at: When a library refresh last had RAWG reject this user's key (401/403),
-        or ``None`` if it hasn't happened since the key was last (re)saved -- see
-        ``db/migrations/0020_enrichment_key_rejection.sql``. A key can be both ``rawg_configured`` (a row
-        exists) and rejected at the same time; that combination is exactly what ``/psn`` needs to render
-        "this key stopped working, re-enter it" instead of a plain healthy-looking configured state.
-    :param opencritic_key_rejected_at: Same as ``rawg_key_rejected_at``, for OpenCritic.
-    """
-
     rawg_configured: bool
     opencritic_configured: bool
     rawg_added_at: datetime | None
@@ -32,143 +56,61 @@ class EnrichmentKeyStatus:
     opencritic_key_rejected_at: datetime | None = None
 
 
+NOTHING_CONFIGURED: Final = EnrichmentKeyStatus(
+    rawg_configured=False, opencritic_configured=False, rawg_added_at=None, opencritic_added_at=None
+)
+
+
 class EnrichmentKeysRepository:
-    """DAO over ``user_enrichment_keys``.
-
-    :param pool: The shared connection pool.
-    """
-
     def __init__(self, pool: AsyncConnectionPool) -> None:
         self._pool = pool
 
     async def get_status(self, sub: str) -> EnrichmentKeyStatus:
-        """Return whether ``sub`` has a RAWG/OpenCritic key configured, and when each was added.
-
-        Always answerable -- a user with no row (never configured either provider) gets both flags
-        ``False``, never a 404; this is a status check, not a resource lookup.
-
-        :param sub: The Identity ``sub`` claim.
-        """
-        sql = (
-            "SELECT rawg_api_key_enc, opencritic_api_key_enc, rawg_added_at, opencritic_added_at, "
-            "rawg_key_rejected_at, opencritic_key_rejected_at "
-            "FROM user_enrichment_keys WHERE identity_sub = %s"
-        )
         async with self._pool.connection() as conn, conn.cursor() as cur:
-            await cur.execute(sql, (sub,))
+            await cur.execute(GET_KEY_STATUS_SQL, (sub,))
             row = await cur.fetchone()
 
         if row is None:
-            return EnrichmentKeyStatus(
-                rawg_configured=False, opencritic_configured=False, rawg_added_at=None, opencritic_added_at=None
-            )
+            return NOTHING_CONFIGURED
+        rawg_key, opencritic_key, rawg_added_at, opencritic_added_at, rawg_rejected_at, opencritic_rejected_at = row
         return EnrichmentKeyStatus(
-            rawg_configured=row[0] is not None,
-            opencritic_configured=row[1] is not None,
-            rawg_added_at=row[2],
-            opencritic_added_at=row[3],
-            rawg_key_rejected_at=row[4],
-            opencritic_key_rejected_at=row[5],
+            rawg_configured=rawg_key is not None,
+            opencritic_configured=opencritic_key is not None,
+            rawg_added_at=rawg_added_at,
+            opencritic_added_at=opencritic_added_at,
+            rawg_key_rejected_at=rawg_rejected_at,
+            opencritic_key_rejected_at=opencritic_rejected_at,
         )
 
     async def get_decrypted_key_material(self, sub: str) -> tuple[bytes | None, bytes | None]:
-        """Return ``(rawg_api_key_enc, opencritic_api_key_enc)`` -- still encrypted, despite the name
-        describing what the caller will do with them next.
-
-        Internal use only -- the caller holds the ``TokenCrypto`` needed to actually decrypt these. Never
-        exposed through a route.
-
-        :param sub: The Identity ``sub`` claim.
-        """
-        sql = "SELECT rawg_api_key_enc, opencritic_api_key_enc FROM user_enrichment_keys WHERE identity_sub = %s"
         async with self._pool.connection() as conn, conn.cursor() as cur:
-            await cur.execute(sql, (sub,))
+            await cur.execute(GET_KEY_MATERIAL_SQL, (sub,))
             row = await cur.fetchone()
         if row is None:
             return None, None
-        return row[0], row[1]
+        rawg_key, opencritic_key = row
+        return rawg_key, opencritic_key
 
     async def upsert_rawg_key(self, sub: str, key_enc: bytes) -> None:
-        """Create or update ``sub``'s RAWG key, leaving any OpenCritic key untouched.
-
-        Also clears ``rawg_key_rejected_at`` -- ``PUT /me/enrichment-keys/rawg`` already validates the key
-        live before calling this (see ``curator.enrichment_keys_routes._validate_key``), so reaching here
-        at all is proof any prior rejection no longer applies.
-
-        :param sub: The Identity ``sub`` claim.
-        :param key_enc: The AES-256-GCM-encrypted API key.
-        """
-        sql = (
-            "INSERT INTO user_enrichment_keys (identity_sub, rawg_api_key_enc, rawg_added_at) "
-            "VALUES (%s, %s, now()) "
-            "ON CONFLICT (identity_sub) DO UPDATE SET "
-            "rawg_api_key_enc = EXCLUDED.rawg_api_key_enc, rawg_added_at = now(), "
-            "rawg_key_rejected_at = NULL, updated_at = now()"
-        )
         async with self._pool.connection() as conn, conn.cursor() as cur:
-            await cur.execute(sql, (sub, key_enc))
+            await cur.execute(UPSERT_RAWG_KEY_SQL, (sub, key_enc))
 
     async def upsert_opencritic_key(self, sub: str, key_enc: bytes) -> None:
-        """Create or update ``sub``'s OpenCritic key, leaving any RAWG key untouched.
-
-        Also clears ``opencritic_key_rejected_at`` -- see :meth:`upsert_rawg_key`.
-
-        :param sub: The Identity ``sub`` claim.
-        :param key_enc: The AES-256-GCM-encrypted API key.
-        """
-        sql = (
-            "INSERT INTO user_enrichment_keys (identity_sub, opencritic_api_key_enc, opencritic_added_at) "
-            "VALUES (%s, %s, now()) "
-            "ON CONFLICT (identity_sub) DO UPDATE SET "
-            "opencritic_api_key_enc = EXCLUDED.opencritic_api_key_enc, opencritic_added_at = now(), "
-            "opencritic_key_rejected_at = NULL, updated_at = now()"
-        )
         async with self._pool.connection() as conn, conn.cursor() as cur:
-            await cur.execute(sql, (sub, key_enc))
+            await cur.execute(UPSERT_OPENCRITIC_KEY_SQL, (sub, key_enc))
 
     async def mark_rawg_key_rejected(self, sub: str) -> None:
-        """Record that ``sub``'s configured RAWG key was just rejected (401/403) during a library refresh.
-
-        A no-op (silently matches zero rows) if ``sub`` has no ``user_enrichment_keys`` row at all --
-        can't happen via the real call path (a refresh only builds a RAWG client, and so can only hit this,
-        for a key that's actually configured), but this method doesn't need to assume that to stay correct.
-
-        :param sub: The Identity ``sub`` claim.
-        """
-        sql = "UPDATE user_enrichment_keys SET rawg_key_rejected_at = now() WHERE identity_sub = %s"
         async with self._pool.connection() as conn, conn.cursor() as cur:
-            await cur.execute(sql, (sub,))
+            await cur.execute(MARK_RAWG_KEY_REJECTED_SQL, (sub,))
 
     async def mark_opencritic_key_rejected(self, sub: str) -> None:
-        """Record that ``sub``'s configured OpenCritic key was just rejected (401/403). See
-        :meth:`mark_rawg_key_rejected`.
-
-        :param sub: The Identity ``sub`` claim.
-        """
-        sql = "UPDATE user_enrichment_keys SET opencritic_key_rejected_at = now() WHERE identity_sub = %s"
         async with self._pool.connection() as conn, conn.cursor() as cur:
-            await cur.execute(sql, (sub,))
+            await cur.execute(MARK_OPENCRITIC_KEY_REJECTED_SQL, (sub,))
 
     async def delete_rawg_key(self, sub: str) -> None:
-        """Clear ``sub``'s RAWG key, leaving any OpenCritic key (and the row itself) intact.
-
-        :param sub: The Identity ``sub`` claim.
-        """
-        sql = (
-            "UPDATE user_enrichment_keys SET rawg_api_key_enc = NULL, rawg_added_at = NULL, "
-            "updated_at = now() WHERE identity_sub = %s"
-        )
         async with self._pool.connection() as conn, conn.cursor() as cur:
-            await cur.execute(sql, (sub,))
+            await cur.execute(DELETE_RAWG_KEY_SQL, (sub,))
 
     async def delete_opencritic_key(self, sub: str) -> None:
-        """Clear ``sub``'s OpenCritic key, leaving any RAWG key (and the row itself) intact.
-
-        :param sub: The Identity ``sub`` claim.
-        """
-        sql = (
-            "UPDATE user_enrichment_keys SET opencritic_api_key_enc = NULL, opencritic_added_at = NULL, "
-            "updated_at = now() WHERE identity_sub = %s"
-        )
         async with self._pool.connection() as conn, conn.cursor() as cur:
-            await cur.execute(sql, (sub,))
+            await cur.execute(DELETE_OPENCRITIC_KEY_SQL, (sub,))

@@ -1,7 +1,3 @@
-"""Tests for DbTokenStore, using a hand-written fake Repository/Redis and the real TokenCrypto (AES-256-GCM
-is exercised directly, not mocked).
-"""
-
 from __future__ import annotations
 
 import inspect
@@ -12,6 +8,14 @@ from datetime import UTC, datetime
 from curator.persistence.crypto import TokenCrypto
 from curator.persistence.db_token_store import DbTokenStore, access_token_cache_key
 from curator.persistence.repository import LinkRecord
+from curator.testing.generated import (
+    lowercase_token,
+    new_access_token_lifetime_seconds,
+    new_identity_sub,
+    new_opaque_token,
+    new_refresh_token_lifetime_seconds,
+    new_utc_instant,
+)
 from curator.token_response import (
     ACCESS_TOKEN_EXPIRES_AT_KEY,
     ACCESS_TOKEN_KEY,
@@ -21,21 +25,11 @@ from curator.token_response import (
     SCOPE_KEY,
     TOKEN_TYPE_KEY,
 )
-from test_values import (
-    lowercase_token,
-    new_access_token_lifetime_seconds,
-    new_identity_sub,
-    new_opaque_token,
-    new_refresh_token_lifetime_seconds,
-    new_utc_instant,
-)
 
 SUB = new_identity_sub()
 
 
 class FakeRepository:
-    """Stands in for Repository: an in-memory dict of sub -> LinkRecord, with call recording."""
-
     def __init__(self) -> None:
         self.links: dict[str, LinkRecord] = {}
         self.upsert_calls: list[tuple] = []
@@ -66,8 +60,6 @@ class FakeRepository:
 
 
 class FakeRedis:
-    """Stands in for the narrow RedisLike protocol: an in-memory string store, with call recording."""
-
     def __init__(self) -> None:
         self.store: dict[str, str] = {}
         self.set_calls: list[tuple[str, str, int | None]] = []
@@ -155,9 +147,6 @@ async def test_load_returns_durable_fields_as_is_when_redis_not_configured():
 
 
 async def test_load_reads_a_two_key_blob_written_by_the_worker_runtime():
-    """The worker persists only ``refresh_token`` and ``refresh_token_expires_at``, dropping the other
-    non-ephemeral keys this runtime happens to store. Both runtimes read the same ``psn_links`` row, so
-    the narrower shape has to round-trip here unchanged."""
     crypto = _make_crypto()
     repo = FakeRepository()
     worker_blob = {
@@ -171,8 +160,6 @@ async def test_load_reads_a_two_key_blob_written_by_the_worker_runtime():
 
 
 async def test_save_round_trips_through_the_two_key_shape_the_worker_writes():
-    """A token response saved here, reduced to the worker's two durable keys, must still load as a
-    usable session -- ``PsnSession.restore`` only requires ``refresh_token`` to be present."""
     crypto = _make_crypto()
     repo = FakeRepository()
     refresh_token = new_opaque_token()
@@ -229,10 +216,6 @@ async def test_load_ignores_corrupt_cached_access_token():
 
 
 async def test_load_returns_durable_dict_even_with_neither_access_nor_refresh_token():
-    """No pre-emptive access_token gate on load() -- an all-but-empty durable dict (the rare case where
-    even the refresh token is absent, e.g. right after a stale access-only session's cache entry expired)
-    is still returned as-is. PsnSession's own _ensure_fresh()/_refresh() surfaces the real PsnAuthError
-    when there is truly nothing usable, rather than DbTokenStore pre-emptively deciding via None."""
     crypto = _make_crypto()
     repo = FakeRepository()
     durable = {SCOPE_KEY: _scope()}
@@ -309,8 +292,7 @@ async def test_save_persists_when_access_token_present_but_refresh_token_absent(
 
     await store.save({ACCESS_TOKEN_KEY: new_opaque_token(), ACCESS_TOKEN_EXPIRES_AT_KEY: access_expires_at})
 
-    assert len(repo.upsert_calls) == 1
-    _, token_response_enc, access_expires, refresh_expires, _ = repo.upsert_calls[0]
+    ((_, token_response_enc, access_expires, refresh_expires, _),) = repo.upsert_calls
     assert json.loads(crypto.decrypt(token_response_enc)) == {}
     assert access_expires == datetime.fromtimestamp(access_expires_at, tz=UTC)
     assert refresh_expires is None
@@ -329,17 +311,20 @@ async def test_save_passes_none_expiries_when_keys_absent():
 
 async def test_save_works_without_redis_configured():
     repo = FakeRepository()
-    store = DbTokenStore(SUB, repo, _make_crypto())
+    crypto = _make_crypto()
+    store = DbTokenStore(SUB, repo, crypto)
+    refresh_token = new_opaque_token()
 
     await store.save(
         {
             ACCESS_TOKEN_KEY: new_opaque_token(),
-            REFRESH_TOKEN_KEY: new_opaque_token(),
+            REFRESH_TOKEN_KEY: refresh_token,
             ACCESS_TOKEN_EXPIRES_AT_KEY: time.time() + _lifetime_seconds(),
         }
     )
 
-    assert len(repo.upsert_calls) == 1
+    ((_, token_response_enc, *_),) = repo.upsert_calls
+    assert json.loads(crypto.decrypt(token_response_enc)) == {REFRESH_TOKEN_KEY: refresh_token}
 
 
 async def test_save_caches_the_access_token_in_redis_with_a_ttl_matching_its_remaining_lifetime():
@@ -347,12 +332,14 @@ async def test_save_caches_the_access_token_in_redis_with_a_ttl_matching_its_rem
     redis = FakeRedis()
     store = DbTokenStore(SUB, repo, _make_crypto(), redis)
     lifetime = _lifetime_seconds()
+    expires_at = time.time() + lifetime
     ephemeral = {
         ACCESS_TOKEN_KEY: new_opaque_token(),
         EXPIRES_IN_KEY: lifetime,
-        ACCESS_TOKEN_EXPIRES_AT_KEY: time.time() + lifetime,
+        ACCESS_TOKEN_EXPIRES_AT_KEY: expires_at,
     }
 
+    saving_from = time.time()
     await store.save(
         {
             **ephemeral,
@@ -363,12 +350,12 @@ async def test_save_caches_the_access_token_in_redis_with_a_ttl_matching_its_rem
         }
     )
 
-    assert len(redis.set_calls) == 1
-    name, value, ex = redis.set_calls[0]
+    saved_by = time.time()
+    ((name, value, ex),) = redis.set_calls
     assert name == access_token_cache_key(SUB)
     assert json.loads(value) == ephemeral
     assert ex is not None
-    assert lifetime - 4 <= ex <= lifetime
+    assert int(expires_at - saved_by) <= ex <= int(expires_at - saving_from)
 
 
 async def test_save_skips_redis_cache_when_access_token_expires_at_missing():

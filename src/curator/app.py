@@ -1,25 +1,11 @@
-"""Curator's FastAPI application: resource-server wiring and route registration.
-
-There is deliberately no module-level ``app = create_app()``. Building the real app resolves every
-Curator setting (OIDC authority, token key, database URL) at construction time via
-:meth:`~curator.settings.Settings.from_config`, which isn't guaranteed to succeed at import time (a test
-collection pass, a linter run, ``python -c "import curator.app"`` with no ``.env`` present, ...). Run the
-real app with ``uvicorn --factory curator.app:create_app`` instead, which calls the factory lazily once
-the process actually starts serving.
-
-Curator is a pure JWT Bearer resource server: it validates access tokens Duende IdentityServer minted
-(``curator.token_validation.JwtValidator``) and never issues one, redirects a browser through a login
-flow, or holds a session of its own -- no server-side session store, no OIDC client registration, no
-cookie.
-"""
-
 from __future__ import annotations
 
 import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TypedDict, cast
+from http import HTTPStatus
+from typing import TYPE_CHECKING, Any, Final, TypedDict, cast
 
 import httpx
 from azure.identity import DefaultAzureCredential as SyncDefaultAzureCredential
@@ -60,6 +46,7 @@ from curator.jobs.repository import JobRunsRepository
 from curator.library.repository import LibraryRepository
 from curator.library_routes import router as library_router
 from curator.link_service import AgentFactory, PsnAgentLike
+from curator.logger_name import CURATOR_LOGGER_NAME
 from curator.me_routes import router as me_router
 from curator.measured_sizes_routes import router as measured_sizes_router
 from curator.persistence.connection import build_connection_pool
@@ -100,10 +87,23 @@ from curator.trophy_routes import router as trophy_router
 if TYPE_CHECKING:
     from typing import Unpack
 
-CURATOR_LOGGER_NAME = "curator"
-HEALTH_PATH = "/health"
-HEALTHY_BODY = "Healthy"
-INTERNAL_SERVER_ERROR_BODY = "Internal Server Error"
+API_TITLE: Final = "Curator"
+HEALTH_PATH: Final = "/health"
+HEALTHY_BODY: Final = "Healthy"
+INTERNAL_SERVER_ERROR_BODY: Final = "Internal Server Error"
+UNHANDLED_EXCEPTION_MESSAGE: Final = "Unhandled exception on %s %s"
+NO_PSN_LINK_MESSAGE: Final = "No PSN link for user {sub!r}."
+
+STORE_TIMEOUT_SECONDS: Final = 45.0
+HTTP_TIMEOUT_SECONDS: Final = 10.0
+HTTP_CONNECT_TIMEOUT_SECONDS: Final = 5.0
+
+COMPONENTS_KEY: Final = "components"
+SECURITY_SCHEMES_KEY: Final = "securitySchemes"
+PATHS_KEY: Final = "paths"
+SECURITY_KEY: Final = "security"
+BEARER_AUTH: Final = "BearerAuth"
+BEARER_AUTH_SCHEMES: Final = {BEARER_AUTH: {"type": "http", "scheme": "bearer", "bearerFormat": "JWT"}}
 
 logger = logging.getLogger(CURATOR_LOGGER_NAME)
 
@@ -132,6 +132,33 @@ class AppCollaborators(TypedDict, total=False):
     social_client_factory: SocialClientFactory | None
     mutation_service_factory: MutationServiceFactory | None
     http_client: httpx.AsyncClient | None
+
+
+@dataclass(frozen=True)
+class _Given:
+    repository: Repository | None = None
+    token_crypto: TokenCrypto | None = None
+    agent_factory: AgentFactory | None = None
+    token_validator: TokenValidatorLike | None = None
+    pool: AsyncConnectionPool | None = None
+    catalog_repository: CatalogRepository | None = None
+    library_repository: LibraryRepository | None = None
+    collections_repository: CollectionsRepository | None = None
+    job_runs_repository: JobRunsRepository | None = None
+    audit_repository: AccountActionLogRepository | None = None
+    enrichment_keys_repository: EnrichmentKeysRepository | None = None
+    profile_repository: ProfileRepository | None = None
+    profile_link_repository: ProfileLinkRepository | None = None
+    follow_repository: FollowRepository | None = None
+    refresh_schedules_repository: RefreshSchedulesRepository | None = None
+    ps_plus_repository: PsPlusRepository | None = None
+    redis_client: Redis | None = None
+    trophy_client_factory: TrophyClientFactory | None = None
+    identity_client_factory: AccountClientFactory | None = None
+    presence_client_factory: PresenceClientFactory | None = None
+    social_client_factory: SocialClientFactory | None = None
+    mutation_service_factory: MutationServiceFactory | None = None
+    http_client: httpx.AsyncClient | None = None
 
 
 @dataclass(frozen=True)
@@ -239,164 +266,87 @@ async def _stop_owned_resources(owned: _OwnedResources) -> None:
 
 
 def create_app(settings: Settings | None = None, **collaborators: Unpack[AppCollaborators]) -> FastAPI:
-    """Build a configured Curator :class:`~fastapi.FastAPI` app.
-
-    Every collaborator defaults to a real implementation built from ``settings``; tests inject
-    hand-written fakes for all of them instead of monkeypatching. Each collaborator is stashed on
-    ``app.state`` so route handlers (which see only ``request``) can reach it.
-
-    :param settings: Resolved application settings; defaults to :meth:`Settings.from_config`.
-    :param repository: The account-linking data-access layer; defaults to a real :class:`Repository` over
-        a shared :class:`~psycopg_pool.AsyncConnectionPool` opened in this app's lifespan (see ``pool``
-        below). Tests that inject their own fake ``repository`` never need a real ``pool`` at all.
-    :param token_crypto: The token-encryption helper; defaults to a real :class:`TokenCrypto` over
-        ``settings.token_key``.
-    :param agent_factory: Builds a PSN agent for a given ``sub`` (and optional ``npsso``); defaults to one
-        backed by :class:`~curator.persistence.db_token_store.DbTokenStore` and
-        :class:`~curator.psn.account_client.AccountClient` over a restored
-        :class:`~curator.psn.session.PsnSession`.
-    :param token_validator: Validates bearer access tokens; defaults to a real
-        :class:`~curator.token_validation.JwtValidator` over ``settings.oidc_authority``.
-    :param pool: The shared connection pool backing every default repository (account-linking, catalog,
-        enrichment, library, collections); only used when ``repository`` is not supplied. Opened/closed in
-        the app's lifespan when this factory creates it.
-    :param catalog_repository: The shared-catalog/canonicalization repository; defaults to a real
-        :class:`~curator.catalog.repository.CatalogRepository` over ``pool``.
-    :param library_repository: The per-user library repository; defaults to a real
-        :class:`~curator.library.repository.LibraryRepository` over ``pool``.
-    :param collections_repository: The collections repository; defaults to a real
-        :class:`~curator.collections.repository.CollectionsRepository` over ``pool``.
-    :param job_runs_repository: The background-job status repository; defaults to a real
-        :class:`~curator.jobs.repository.JobRunsRepository` over ``pool``.
-    :param audit_repository: The defensive account-action-log repository; defaults to a real
-        :class:`~curator.audit.repository.AccountActionLogRepository` over ``pool``. Deliberately kept
-        separate from ``repository`` -- see that class's docstring.
-    :param enrichment_keys_repository: The per-user BYOK RAWG/OpenCritic key repository; defaults to a
-        real :class:`~curator.persistence.enrichment_keys_repository.EnrichmentKeysRepository` over
-        ``pool``.
-    :param profile_repository: The per-user public-profile display-settings repository; defaults to a real
-        :class:`~curator.persistence.profile_repository.ProfileRepository` over ``pool``.
-    :param profile_link_repository: The declared-PS-profile-links repository; defaults to a real
-        :class:`~curator.persistence.profile_link_repository.ProfileLinkRepository` over ``pool``.
-    :param follow_repository: The follow-graph repository; defaults to a real
-        :class:`~curator.persistence.follow_repository.FollowRepository` over ``pool``.
-    :param ps_plus_repository: The PS Plus catalog repository; defaults to a real
-        :class:`~curator.catalog.ps_plus_repository.PsPlusRepository` over ``pool``. Also backs the walk
-        service and the scheduler, which is constructed but never started here.
-    :param redis_client: The shared Redis client backing the distributed PSN rate limiter
-        (:class:`~curator.psn.rate_limiter.RedisRateLimiter`) and trophy-read caching
-        (:class:`~curator.psn.trophy_cache.CachedTrophyClient`); defaults to
-        :func:`~curator.redis_client.build_redis_client` over ``settings``. :meth:`Settings.from_config`
-        requires Redis, and the lifespan pings a client this factory built before the app serves anything;
-        only a directly constructed ``settings`` with no host yields ``None``.
-    :param trophy_client_factory: Builds a trophy client for a given ``sub``; defaults to
-        :func:`_default_trophy_client_factory` over the same collaborators as ``agent_factory``.
-    :param identity_client_factory: Builds an :class:`~curator.psn.account_client.AccountClient` for a given
-        (already-linked) ``sub``; defaults to :func:`_default_identity_client_factory`. Never cached.
-    :param presence_client_factory: Builds a :class:`~curator.psn.presence_client.PresenceClient` for a
-        given (already-linked) ``sub``; defaults to :func:`_default_presence_client_factory`. Never cached
-        -- presence is live-only.
-    :param mutation_service_factory: Builds a :class:`~curator.psn.mutation_service.MutationService` for a
-        given (already-linked) ``sub``; defaults to :func:`_default_mutation_service_factory`. Never cached.
-        Backs ``curator.social_routes``.
-    :param social_client_factory: Builds a :class:`~curator.psn.social_client.SocialClient` for a given
-        (already-linked) ``sub``; defaults to :func:`_default_social_client_factory`. Never cached. Backs
-        both ``curator.devices_routes``'s self-only ``devices()`` call and ``curator.profile_routes``'s
-        cross-user ``profile()``/``online_id()`` calls (built from the *viewer's* own sub, called with the
-        *target's* ``account_id`` -- see that module's docstring).
-    :param http_client: The shared outbound HTTP client used for the admin RAWG/OpenCritic singletons, the
-        per-user library-refresh clients, and BYOK key-save validation; defaults to a real
-        :class:`httpx.AsyncClient`. Tests inject one wired to an ``httpx.MockTransport`` instead of hitting
-        the network.
-    :returns: The configured :class:`~fastapi.FastAPI` app.
-    """
     settings = settings or Settings.from_config()
-    given_repository = collaborators.get("repository")
-    given_pool = collaborators.get("pool")
-    owns_pool = given_repository is None and given_pool is None
-    pool = given_pool or (build_connection_pool(settings.database_url) if given_repository is None else None)
+    given = _Given(**collaborators)
+    owns_pool = given.repository is None and given.pool is None
+    pool = given.pool or (build_connection_pool(settings.database_url) if given.repository is None else None)
     shared_pool = cast(AsyncConnectionPool, pool)
 
-    given_redis_client = collaborators.get("redis_client")
-    owns_redis = given_redis_client is None
-    redis_client = given_redis_client or build_redis_client(settings)
+    owns_redis = given.redis_client is None
+    redis_client = given.redis_client or build_redis_client(settings)
     redis_adapter = RedisAdapter(redis_client) if redis_client is not None else None
     rate_limiter: RateLimiter | None = RedisRateLimiter(redis_adapter) if redis_adapter is not None else None
 
-    repository = _given(given_repository, lambda: Repository(shared_pool))
-    token_crypto = _given(collaborators.get("token_crypto"), lambda: TokenCrypto.from_config(settings.token_key))
+    repository = _given(given.repository, lambda: Repository(shared_pool))
+    token_crypto = _given(given.token_crypto, lambda: TokenCrypto.from_config(settings.token_key))
     agent_factory = _given(
-        collaborators.get("agent_factory"),
+        given.agent_factory,
         lambda: _default_agent_factory(repository, token_crypto, rate_limiter, redis_adapter),
     )
     trophy_client_factory = _given(
-        collaborators.get("trophy_client_factory"),
+        given.trophy_client_factory,
         lambda: _default_trophy_client_factory(repository, token_crypto, rate_limiter, redis_adapter),
     )
     identity_client_factory = _given(
-        collaborators.get("identity_client_factory"),
+        given.identity_client_factory,
         lambda: _default_identity_client_factory(repository, token_crypto, rate_limiter, redis_adapter),
     )
     presence_client_factory = _given(
-        collaborators.get("presence_client_factory"),
+        given.presence_client_factory,
         lambda: _default_presence_client_factory(repository, token_crypto, rate_limiter, redis_adapter),
     )
     social_client_factory = _given(
-        collaborators.get("social_client_factory"),
+        given.social_client_factory,
         lambda: _default_social_client_factory(repository, token_crypto, rate_limiter, redis_adapter),
     )
-    token_validator = _given(collaborators.get("token_validator"), lambda: JwtValidator(settings.oidc_authority))
-    catalog_repository = _given(collaborators.get("catalog_repository"), lambda: CatalogRepository(shared_pool))
-    library_repository = _given(collaborators.get("library_repository"), lambda: LibraryRepository(shared_pool))
-    collections_repository = _given(
-        collaborators.get("collections_repository"), lambda: CollectionsRepository(shared_pool)
-    )
+    token_validator = _given(given.token_validator, lambda: JwtValidator(settings.oidc_authority))
+    catalog_repository = _given(given.catalog_repository, lambda: CatalogRepository(shared_pool))
+    library_repository = _given(given.library_repository, lambda: LibraryRepository(shared_pool))
+    collections_repository = _given(given.collections_repository, lambda: CollectionsRepository(shared_pool))
     collection_orchestrator = CollectionOrchestrator(collections_repository)
     store_catalog_client = StoreCatalogClient(
-        httpx.AsyncClient(timeout=45.0, verify=shared_ssl_context()),
+        httpx.AsyncClient(timeout=STORE_TIMEOUT_SECONDS, verify=shared_ssl_context()),
         endpoint=settings.store_graphql_endpoint,
         query_hashes=settings.store_query_hashes,
     )
     store_backfill_service = StoreBackfillService(store_catalog_client, catalog_repository)
-    ps_plus_repository = _given(collaborators.get("ps_plus_repository"), lambda: PsPlusRepository(shared_pool))
+    ps_plus_repository = _given(given.ps_plus_repository, lambda: PsPlusRepository(shared_pool))
     ps_plus_walk_service = PsPlusWalkService(store_catalog_client, ps_plus_repository, catalog_repository)
     ps_plus_walk_scheduler = PsPlusWalkScheduler(ps_plus_walk_service, ps_plus_repository)
-    job_runs_repository = _given(collaborators.get("job_runs_repository"), lambda: JobRunsRepository(shared_pool))
-    audit_repository = _given(collaborators.get("audit_repository"), lambda: AccountActionLogRepository(shared_pool))
-    enrichment_keys_repository = _given(
-        collaborators.get("enrichment_keys_repository"), lambda: EnrichmentKeysRepository(shared_pool)
-    )
-    profile_repository = _given(collaborators.get("profile_repository"), lambda: ProfileRepository(shared_pool))
-    profile_link_repository = _given(
-        collaborators.get("profile_link_repository"), lambda: ProfileLinkRepository(shared_pool)
-    )
-    follow_repository = _given(collaborators.get("follow_repository"), lambda: FollowRepository(shared_pool))
+    job_runs_repository = _given(given.job_runs_repository, lambda: JobRunsRepository(shared_pool))
+    audit_repository = _given(given.audit_repository, lambda: AccountActionLogRepository(shared_pool))
+    enrichment_keys_repository = _given(given.enrichment_keys_repository, lambda: EnrichmentKeysRepository(shared_pool))
+    profile_repository = _given(given.profile_repository, lambda: ProfileRepository(shared_pool))
+    profile_link_repository = _given(given.profile_link_repository, lambda: ProfileLinkRepository(shared_pool))
+    follow_repository = _given(given.follow_repository, lambda: FollowRepository(shared_pool))
     refresh_schedules_repository = _given(
-        collaborators.get("refresh_schedules_repository"), lambda: RefreshSchedulesRepository(shared_pool)
+        given.refresh_schedules_repository, lambda: RefreshSchedulesRepository(shared_pool)
     )
     mutation_service_factory = _given(
-        collaborators.get("mutation_service_factory"),
+        given.mutation_service_factory,
         lambda: _default_mutation_service_factory(
             repository, token_crypto, rate_limiter, redis_adapter, shared_pool, audit_repository
         ),
     )
 
-    given_http_client = collaborators.get("http_client")
     http_client = _given(
-        given_http_client,
-        lambda: httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0), verify=shared_ssl_context()),
+        given.http_client,
+        lambda: httpx.AsyncClient(
+            timeout=httpx.Timeout(HTTP_TIMEOUT_SECONDS, connect=HTTP_CONNECT_TIMEOUT_SECONDS),
+            verify=shared_ssl_context(),
+        ),
     )
 
     service_bus = _service_bus(settings, job_runs_repository)
     owned = _OwnedResources(
         pool=pool if owns_pool else None,
         redis_client=redis_client if owns_redis else None,
-        http_client=http_client if given_http_client is None else None,
+        http_client=http_client if given.http_client is None else None,
         service_bus=service_bus,
         ps_plus_walk_scheduler=ps_plus_walk_scheduler,
     )
 
-    app = _CuratorApi(title="Curator", lifespan=_lifespan(owned))
+    app = _CuratorApi(title=API_TITLE, lifespan=_lifespan(owned))
 
     app.state.settings = settings
     app.state.http_client = http_client
@@ -458,21 +408,8 @@ def create_app(settings: Settings | None = None, **collaborators: Unpack[AppColl
 
     @app.exception_handler(Exception)
     async def _log_unhandled_exception(request: Request, exc: Exception) -> PlainTextResponse:
-        """Log every otherwise-unhandled exception through the ``curator`` logger before responding.
-
-        Gunicorn's ``UvicornWorker`` and uvicorn's own ASGI protocol layer already log unhandled
-        exceptions via the ``uvicorn.error`` logger, but that logger's ancestor ``uvicorn`` sets
-        ``propagate=False`` in uvicorn's default logging config -- so those records never reach the root
-        logger, and therefore never reach the Elasticsearch handler :func:`curator.telemetry
-        ._configure_elasticsearch_logging` attaches to root. Logging explicitly here, through a logger
-        with no such propagation break, is what actually gets a stack trace shipped to Elasticsearch.
-        Starlette always re-raises the exception after this handler runs (see
-        ``ServerErrorMiddleware.__call__``), so OpenTelemetry's FastAPI instrumentation still records the
-        exception on the span exactly as before -- this handler only adds logging, and reproduces the same
-        plain-text 500 Starlette's own default handler would have returned.
-        """
-        logger.error("Unhandled exception on %s %s", request.method, request.url.path, exc_info=exc)
-        return PlainTextResponse(INTERNAL_SERVER_ERROR_BODY, status_code=500)
+        logger.error(UNHANDLED_EXCEPTION_MESSAGE, request.method, request.url.path, exc_info=exc)
+        return PlainTextResponse(INTERNAL_SERVER_ERROR_BODY, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
 
     configure_telemetry(app, settings)
 
@@ -480,29 +417,22 @@ def create_app(settings: Settings | None = None, **collaborators: Unpack[AppColl
 
 
 def _openapi_schema_with_bearer_auth(app: FastAPI) -> dict[str, Any]:
-    """Build (and cache) Curator's OpenAPI schema with a ``BearerAuth`` security scheme applied to every
-    route except the anonymous ``/health`` probe.
-    """
     if app.openapi_schema:
         return app.openapi_schema
 
     schema = get_openapi(title=app.title, version=app.version, routes=app.routes)
-    schema.setdefault("components", {})["securitySchemes"] = {
-        "BearerAuth": {"type": "http", "scheme": "bearer", "bearerFormat": "JWT"}
-    }
-    for path, path_item in schema.get("paths", {}).items():
+    schema.setdefault(COMPONENTS_KEY, {})[SECURITY_SCHEMES_KEY] = BEARER_AUTH_SCHEMES
+    for path, path_item in schema.get(PATHS_KEY, {}).items():
         if path == HEALTH_PATH:
             continue
         for operation in path_item.values():
-            operation["security"] = [{"BearerAuth": []}]
+            operation[SECURITY_KEY] = [{BEARER_AUTH: []}]
 
     app.openapi_schema = schema
     return schema
 
 
 class _CuratorApi(FastAPI):
-    """Curator's app, whose OpenAPI schema applies ``BearerAuth`` to every route but ``/health``."""
-
     def openapi(self) -> dict[str, Any]:
         return _openapi_schema_with_bearer_auth(self)
 
@@ -513,16 +443,6 @@ def _default_agent_factory(
     rate_limiter: RateLimiter | None,
     redis_adapter: RedisAdapter | None,
 ) -> AgentFactory:
-    """Build the production ``agent_factory``: a real :class:`~curator.psn.account_client.AccountClient`
-    per call, backed by a fresh :class:`~curator.persistence.db_token_store.DbTokenStore` for the given
-    user and a :class:`~curator.psn.session.PsnSession` restored (or freshly bootstrapped from ``npsso``)
-    against it.
-
-    :param rate_limiter: The shared distributed PSN rate limiter (``None`` throttles nothing).
-    :param redis_adapter: The shared Redis adapter backing the access-token cache (``None`` disables it;
-        see :class:`~curator.persistence.db_token_store.DbTokenStore`).
-    """
-
     async def factory(sub: str, npsso: str | None = None) -> PsnAgentLike:
         token_store = DbTokenStore(sub, repository, token_crypto, redis_adapter)
         session = await PsnSession.restore(npsso, token_store, rate_limiter=rate_limiter)
@@ -531,30 +451,27 @@ def _default_agent_factory(
     return factory
 
 
+async def _linked_session(
+    sub: str,
+    repository: Repository,
+    token_crypto: TokenCrypto,
+    rate_limiter: RateLimiter | None,
+    redis_adapter: RedisAdapter | None,
+) -> PsnSession:
+    token_store = DbTokenStore(sub, repository, token_crypto, redis_adapter)
+    if await token_store.load() is None:
+        raise RuntimeError(NO_PSN_LINK_MESSAGE.format(sub=sub))
+    return await PsnSession.restore(None, token_store, rate_limiter=rate_limiter)
+
+
 def _default_trophy_client_factory(
     repository: Repository,
     token_crypto: TokenCrypto,
     rate_limiter: RateLimiter | None,
     redis_adapter: RedisAdapter | None,
 ) -> TrophyClientFactory:
-    """Build the production ``trophy_client_factory``: a real :class:`~curator.psn.trophy_client.TrophyClient`
-    per call, backed by a fresh :class:`~curator.persistence.db_token_store.DbTokenStore`/
-    :class:`~curator.psn.session.PsnSession` for the given (already-linked) user, wrapped in
-    :class:`~curator.psn.trophy_cache.CachedTrophyClient` when Redis is configured.
-
-    :param rate_limiter: The shared distributed PSN rate limiter (``None`` throttles nothing).
-    :param redis_adapter: The shared Redis adapter (``None`` disables both trophy-read caching and the
-        access-token cache).
-    :raises RuntimeError: If the caller has no stored PSN link.
-    """
-
     async def factory(sub: str) -> TrophyClient | CachedTrophyClient:
-        token_store = DbTokenStore(sub, repository, token_crypto, redis_adapter)
-        saved = await token_store.load()
-        if saved is None:
-            raise RuntimeError(f"No PSN link for user {sub!r}; cannot fetch trophies.")
-
-        session = await PsnSession.restore(None, token_store, rate_limiter=rate_limiter)
+        session = await _linked_session(sub, repository, token_crypto, rate_limiter, redis_adapter)
         client = TrophyClient(session)
         if redis_adapter is None:
             return client
@@ -569,23 +486,8 @@ def _default_identity_client_factory(
     rate_limiter: RateLimiter | None,
     redis_adapter: RedisAdapter | None,
 ) -> AccountClientFactory:
-    """Build the production ``identity_client_factory``: a real
-    :class:`~curator.psn.account_client.AccountClient` per call, backed by a fresh
-    :class:`~curator.persistence.db_token_store.DbTokenStore`/:class:`~curator.psn.session.PsnSession` for
-    the given (already-linked) user. Never wrapped in a cache.
-
-    :param rate_limiter: The shared distributed PSN rate limiter (``None`` throttles nothing).
-    :param redis_adapter: The shared Redis adapter (``None`` disables the access-token cache).
-    :raises RuntimeError: If the caller has no stored PSN link (mirrors ``_default_trophy_client_factory``).
-    """
-
     async def factory(sub: str) -> AccountClient:
-        token_store = DbTokenStore(sub, repository, token_crypto, redis_adapter)
-        saved = await token_store.load()
-        if saved is None:
-            raise RuntimeError(f"No PSN link for user {sub!r}; cannot fetch identity.")
-
-        session = await PsnSession.restore(None, token_store, rate_limiter=rate_limiter)
+        session = await _linked_session(sub, repository, token_crypto, rate_limiter, redis_adapter)
         return AccountClient(session)
 
     return factory
@@ -597,24 +499,8 @@ def _default_presence_client_factory(
     rate_limiter: RateLimiter | None,
     redis_adapter: RedisAdapter | None,
 ) -> PresenceClientFactory:
-    """Build the production ``presence_client_factory``: a real
-    :class:`~curator.psn.presence_client.PresenceClient` per call, backed by a fresh
-    :class:`~curator.persistence.db_token_store.DbTokenStore`/:class:`~curator.psn.session.PsnSession` for
-    the given (already-linked) user. Never wrapped in a cache -- presence is live-only, no caching client
-    exists for it.
-
-    :param rate_limiter: The shared distributed PSN rate limiter (``None`` throttles nothing).
-    :param redis_adapter: The shared Redis adapter (``None`` disables the access-token cache).
-    :raises RuntimeError: If the caller has no stored PSN link (mirrors ``_default_trophy_client_factory``).
-    """
-
     async def factory(sub: str) -> PresenceClient:
-        token_store = DbTokenStore(sub, repository, token_crypto, redis_adapter)
-        saved = await token_store.load()
-        if saved is None:
-            raise RuntimeError(f"No PSN link for user {sub!r}; cannot fetch presence.")
-
-        session = await PsnSession.restore(None, token_store, rate_limiter=rate_limiter)
+        session = await _linked_session(sub, repository, token_crypto, rate_limiter, redis_adapter)
         return PresenceClient(session)
 
     return factory
@@ -628,22 +514,8 @@ def _default_mutation_service_factory(
     pool: AsyncConnectionPool,
     audit_repository: AccountActionLogRepository,
 ) -> MutationServiceFactory:
-    """Build the production ``mutation_service_factory``: a real
-    :class:`~curator.psn.mutation_service.MutationService` per call, guarded by a
-    :class:`~curator.psn.safety.MutationGuard` reading the caller's live PSN link and mutation count.
-
-    :param rate_limiter: The shared distributed PSN rate limiter (``None`` throttles nothing).
-    :param redis_adapter: The shared Redis adapter (``None`` disables the access-token cache).
-    :raises RuntimeError: If the caller has no stored PSN link (mirrors ``_default_social_client_factory``).
-    """
-
     async def factory(sub: str) -> MutationService:
-        token_store = DbTokenStore(sub, repository, token_crypto, redis_adapter)
-        saved = await token_store.load()
-        if saved is None:
-            raise RuntimeError(f"No PSN link for user {sub!r}; cannot build a mutation service.")
-
-        session = await PsnSession.restore(None, token_store, rate_limiter=rate_limiter)
+        session = await _linked_session(sub, repository, token_crypto, rate_limiter, redis_adapter)
         guard = MutationGuard(sub, PinnedAccountRepository(pool), repository, audit_repository)
         return MutationService(session, guard)
 
@@ -656,23 +528,8 @@ def _default_social_client_factory(
     rate_limiter: RateLimiter | None,
     redis_adapter: RedisAdapter | None,
 ) -> SocialClientFactory:
-    """Build the production ``social_client_factory``: a real
-    :class:`~curator.psn.social_client.SocialClient` per call, backed by a fresh
-    :class:`~curator.persistence.db_token_store.DbTokenStore`/:class:`~curator.psn.session.PsnSession` for
-    the given (already-linked) user. Never wrapped in a cache.
-
-    :param rate_limiter: The shared distributed PSN rate limiter (``None`` throttles nothing).
-    :param redis_adapter: The shared Redis adapter (``None`` disables the access-token cache).
-    :raises RuntimeError: If the caller has no stored PSN link (mirrors ``_default_trophy_client_factory``).
-    """
-
     async def factory(sub: str) -> SocialClient:
-        token_store = DbTokenStore(sub, repository, token_crypto, redis_adapter)
-        saved = await token_store.load()
-        if saved is None:
-            raise RuntimeError(f"No PSN link for user {sub!r}; cannot build a social client.")
-
-        session = await PsnSession.restore(None, token_store, rate_limiter=rate_limiter)
+        session = await _linked_session(sub, repository, token_crypto, rate_limiter, redis_adapter)
         return SocialClient(session)
 
     return factory

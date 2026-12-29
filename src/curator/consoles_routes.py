@@ -1,11 +1,8 @@
-"""A console's own storage never needs a playability check here -- it is always directly playable for both
-platforms the console itself supports (that is what "built-in" means). The USB-can't-run-PS5-games rule
-only applies to attached swappable storage; see ``curator.storage_devices_routes``.
-"""
-
 from __future__ import annotations
 
-from typing import Annotated, Final, Literal
+from enum import StrEnum
+from http import HTTPStatus
+from typing import Annotated, Final
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -16,7 +13,11 @@ from curator.audit.repository import ACTION_DEVICE_LINK_CHECK, OUTCOME_FAILED
 from curator.collections.console_model_defaults import default_capacity_gb
 from curator.collections.repository import CollectionsRepository, UserConsole
 from curator.deps import require_bearer
-from curator.openapi_responses import BAD_REQUEST_RESPONSE, BEARER_ERROR_RESPONSES, NOT_FOUND_RESPONSE
+from curator.openapi_responses import (
+    BAD_REQUEST_RESPONSES,
+    BEARER_ERROR_RESPONSES,
+    NOT_FOUND_RESPONSES,
+)
 from curator.persistence.repository import Repository
 from curator.psn.device_registrations import collapse_by_device_id
 from curator.psn.errors import PsnAuthError
@@ -25,42 +26,35 @@ from curator.psn.title_platform import ConsolePlatform, console_platform, platfo
 from curator.storage_devices_routes import StorageDeviceResponse, storage_device_response
 from curator.token_validation import TokenClaims
 
-router = APIRouter(prefix="/consoles", tags=["consoles"])
+CONSOLES_TAG: Final = "consoles"
+CONSOLES_PATH: Final = "/consoles"
+CONSOLE_PATH: Final = CONSOLES_PATH + "/{console_id}"
+CONSOLE_INSTALLS_PATH: Final = CONSOLE_PATH + "/installs"
+CONSOLE_DEVICE_LINK_PATH: Final = CONSOLE_PATH + "/device-link"
+CONSOLE_INSTALL_MAP_PATH: Final = CONSOLE_PATH + "/install-map"
+CONSOLE_INSTALLS_GAME_PATH: Final = CONSOLE_INSTALLS_PATH + "/{game_id}"
+
+router = APIRouter(tags=[CONSOLES_TAG])
+
+CONSOLE_NOT_LINKED_DETAIL: Final = "Console is not linked to a device."
+
 
 CONSOLE_NOT_FOUND_DETAIL = "Console not found."
 
-ConsoleDeviceLinkState = Literal["linked", "device_deactivated", "device_missing", "not_checked"]
-"""What PSN says about a console's linked device. ``not_checked`` is the explicit state when
-``harvest_devices`` is off or PSN could not be asked; it is never an omitted field."""
 
-DEVICE_LINK_LINKED: Final[Literal["linked"]] = "linked"
-DEVICE_LINK_DEACTIVATED: Final[Literal["device_deactivated"]] = "device_deactivated"
-DEVICE_LINK_MISSING: Final[Literal["device_missing"]] = "device_missing"
-DEVICE_LINK_NOT_CHECKED: Final[Literal["not_checked"]] = "not_checked"
+class ConsoleDeviceLinkState(StrEnum):
+    LINKED = "linked"
+    DEVICE_DEACTIVATED = "device_deactivated"
+    DEVICE_MISSING = "device_missing"
+    NOT_CHECKED = "not_checked"
 
 
 class ConsoleDeviceLinkResponse(BaseModel):
-    """A console's link to a PSN-registered device, and what PSN currently says about that device.
-
-    :param state: ``linked`` when PSN still lists the device with no deactivation date;
-        ``device_deactivated`` when it lists it with one; ``device_missing`` when it no longer lists it at
-        all; ``not_checked`` when the ``harvest_devices`` preference is off or PSN could not be reached.
-        The mapping row itself is never deleted by the server.
-    """
-
     device_id: str
     state: ConsoleDeviceLinkState
 
 
 class ConsoleRequest(BaseModel):
-    """The ``POST /consoles`` request body.
-
-    ``raw_capacity_gb`` is optional -- see :func:`~curator.collections.console_model_defaults
-    .default_capacity_gb`. ``model`` is purely informational (drives that default lookup at creation
-    time only) and is never validated against a known list; an unrecognized or absent model just means a
-    coarser, platform-level default rather than a rejected request.
-    """
-
     name: str
     platform: str
     raw_capacity_gb: float | None = None
@@ -71,9 +65,6 @@ class ConsoleRequest(BaseModel):
 
 
 class ConsoleUpdateRequest(BaseModel):
-    """The ``PATCH /consoles/{console_id}`` request body -- every field optional, ``None`` leaves it
-    unchanged. ``platform`` is intentionally absent: a console's platform never changes after creation."""
-
     name: str | None = None
     raw_capacity_gb: float | None = None
     update_buffer_gb: float | None = None
@@ -82,18 +73,6 @@ class ConsoleUpdateRequest(BaseModel):
 
 
 class ConsoleResponse(BaseModel):
-    """One console, including its derived usable capacity.
-
-    :param capacity_is_default: ``True`` only in the response to the ``POST`` that created this console,
-        when ``raw_capacity_gb`` was omitted and this capacity was auto-assigned rather than supplied --
-        never persisted, never present on ``GET``/``PATCH``/``LIST`` (by then the number is just the
-        console's real recorded capacity, defaulted or not, with no distinction left to flag). A client
-        uses this one-time signal to show "we guessed this, please correct it if wrong" rather than
-        presenting a guess as a confirmed fact.
-    :param device_link: The console's PSN device link and its live state, populated by ``GET /consoles``
-        only; ``None`` when the console is linked to no device, and on every other route.
-    """
-
     console_id: str
     name: str
     platform: str
@@ -108,38 +87,25 @@ class ConsoleResponse(BaseModel):
 
 
 class ConsoleInstallRequest(BaseModel):
-    """The ``PUT /consoles/{console_id}/installs/{game_id}`` request body."""
-
     installed: bool
 
 
 class ConsoleInstallResponse(BaseModel):
-    """The ``PUT /consoles/{console_id}/installs/{game_id}`` response body."""
-
     console_id: str
     game_id: str
     installed: bool
 
 
 class ConsoleInstallsResponse(BaseModel):
-    """The ``GET /consoles/{console_id}/installs`` response body -- every game id currently marked
-    installed on this console's own built-in storage, for Librarian to hydrate its install toggle from
-    instead of relying on session-only state."""
-
     game_ids: list[str]
 
 
 class AttachedStorageDeviceInstalls(BaseModel):
-    """One storage device attached to the console, with every game id marked installed on it."""
-
     device: StorageDeviceResponse
     game_ids: list[str]
 
 
 class ConsoleInstallMapResponse(BaseModel):
-    """The ``GET /consoles/{console_id}/install-map`` response body -- the game ids installed on the
-    console's own built-in storage, and each storage device attached to it with its own installs."""
-
     game_ids: list[str]
     attached_devices: list[AttachedStorageDeviceInstalls]
 
@@ -148,7 +114,7 @@ def _console_platform(value: str) -> ConsolePlatform:
     try:
         return console_platform(value)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=platform_vocabulary_message()) from exc
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=platform_vocabulary_message()) from exc
 
 
 def _to_response(
@@ -175,17 +141,12 @@ def _to_response(
 async def _device_link_states(
     request: Request, sub: str, device_id_by_console: dict[str, str]
 ) -> dict[str, ConsoleDeviceLinkResponse]:
-    """Resolve each linked console's device state, asking PSN only when the caller allows it.
-
-    Zero PSN calls when nothing is linked or ``harvest_devices`` is off; a PSN failure of any kind
-    reports ``not_checked`` rather than failing the console list.
-    """
     if not device_id_by_console:
         return {}
 
     def unchecked() -> dict[str, ConsoleDeviceLinkResponse]:
         return {
-            console_id: ConsoleDeviceLinkResponse(device_id=device_id, state=DEVICE_LINK_NOT_CHECKED)
+            console_id: ConsoleDeviceLinkResponse(device_id=device_id, state=ConsoleDeviceLinkState.NOT_CHECKED)
             for console_id, device_id in device_id_by_console.items()
         }
 
@@ -210,16 +171,16 @@ async def _device_link_states(
         device = listed.get(device_id)
         state: ConsoleDeviceLinkState
         if device is None:
-            state = DEVICE_LINK_MISSING
+            state = ConsoleDeviceLinkState.DEVICE_MISSING
         elif device.deactivation_date:
-            state = DEVICE_LINK_DEACTIVATED
+            state = ConsoleDeviceLinkState.DEVICE_DEACTIVATED
         else:
-            state = DEVICE_LINK_LINKED
+            state = ConsoleDeviceLinkState.LINKED
         states[console_id] = ConsoleDeviceLinkResponse(device_id=device_id, state=state)
     return states
 
 
-@router.post("", status_code=201, responses={**BEARER_ERROR_RESPONSES, 400: BAD_REQUEST_RESPONSE})
+@router.post(CONSOLES_PATH, status_code=HTTPStatus.CREATED, responses=BAD_REQUEST_RESPONSES)
 async def create_console(
     request: Request, body: ConsoleRequest, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> ConsoleResponse:
@@ -256,7 +217,7 @@ async def create_console(
     return _to_response(console, capacity_is_default=capacity_is_default)
 
 
-@router.get("", responses={**BEARER_ERROR_RESPONSES})
+@router.get(CONSOLES_PATH, responses=BEARER_ERROR_RESPONSES)
 async def list_consoles(
     request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> list[ConsoleResponse]:
@@ -273,7 +234,7 @@ async def list_consoles(
     return [_to_response(console, device_link=states.get(console.console_id)) for console in consoles]
 
 
-@router.get("/{console_id}", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.get(CONSOLE_PATH, responses=NOT_FOUND_RESPONSES)
 async def get_console(
     request: Request, console_id: str, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> ConsoleResponse:
@@ -284,11 +245,11 @@ async def get_console(
     repository: CollectionsRepository = request.app.state.collections_repository
     console = await repository.get_console(claims.sub, console_id)
     if console is None:
-        raise HTTPException(status_code=404, detail=CONSOLE_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=CONSOLE_NOT_FOUND_DETAIL)
     return _to_response(console)
 
 
-@router.patch("/{console_id}", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.patch(CONSOLE_PATH, responses=NOT_FOUND_RESPONSES)
 async def update_console(
     request: Request,
     console_id: str,
@@ -310,11 +271,11 @@ async def update_console(
         fill_order=body.fill_order,
     )
     if console is None:
-        raise HTTPException(status_code=404, detail=CONSOLE_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=CONSOLE_NOT_FOUND_DETAIL)
     return _to_response(console)
 
 
-@router.delete("/{console_id}", status_code=204, responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.delete(CONSOLE_PATH, status_code=HTTPStatus.NO_CONTENT, responses=NOT_FOUND_RESPONSES)
 async def delete_console(
     request: Request, console_id: str, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> None:
@@ -326,16 +287,14 @@ async def delete_console(
     repository: CollectionsRepository = request.app.state.collections_repository
     deleted = await repository.delete_console(claims.sub, console_id)
     if not deleted:
-        raise HTTPException(status_code=404, detail=CONSOLE_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=CONSOLE_NOT_FOUND_DETAIL)
 
 
 class DeviceLinkRequest(BaseModel):
-    """Body for ``PUT /consoles/{console_id}/device-link``."""
-
     device_id: str
 
 
-@router.put("/{console_id}/device-link", status_code=204, responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.put(CONSOLE_DEVICE_LINK_PATH, status_code=HTTPStatus.NO_CONTENT, responses=NOT_FOUND_RESPONSES)
 async def link_console_device(
     request: Request, console_id: str, body: DeviceLinkRequest, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> None:
@@ -347,13 +306,11 @@ async def link_console_device(
     """
     repository: CollectionsRepository = request.app.state.collections_repository
     if await repository.get_console(claims.sub, console_id) is None:
-        raise HTTPException(status_code=404, detail=CONSOLE_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=CONSOLE_NOT_FOUND_DETAIL)
     await repository.link_console_device(claims.sub, console_id, body.device_id)
 
 
-@router.delete(
-    "/{console_id}/device-link", status_code=204, responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE}
-)
+@router.delete(CONSOLE_DEVICE_LINK_PATH, status_code=HTTPStatus.NO_CONTENT, responses=NOT_FOUND_RESPONSES)
 async def unlink_console_device(
     request: Request, console_id: str, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> None:
@@ -363,12 +320,12 @@ async def unlink_console_device(
     """
     repository: CollectionsRepository = request.app.state.collections_repository
     if await repository.get_console(claims.sub, console_id) is None:
-        raise HTTPException(status_code=404, detail=CONSOLE_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=CONSOLE_NOT_FOUND_DETAIL)
     if not await repository.unlink_console_device(claims.sub, console_id):
-        raise HTTPException(status_code=404, detail="Console is not linked to a device.")
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=CONSOLE_NOT_LINKED_DETAIL)
 
 
-@router.get("/{console_id}/installs", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.get(CONSOLE_INSTALLS_PATH, responses=NOT_FOUND_RESPONSES)
 async def get_console_installs(
     request: Request, console_id: str, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> ConsoleInstallsResponse:
@@ -378,12 +335,12 @@ async def get_console_installs(
     """
     repository: CollectionsRepository = request.app.state.collections_repository
     if await repository.get_console(claims.sub, console_id) is None:
-        raise HTTPException(status_code=404, detail=CONSOLE_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=CONSOLE_NOT_FOUND_DETAIL)
     game_ids = await repository.list_installed_game_ids(console_id)
     return ConsoleInstallsResponse(game_ids=sorted(game_ids))
 
 
-@router.get("/{console_id}/install-map", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.get(CONSOLE_INSTALL_MAP_PATH, responses=NOT_FOUND_RESPONSES)
 async def get_console_install_map(
     request: Request, console_id: str, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> ConsoleInstallMapResponse:
@@ -396,7 +353,7 @@ async def get_console_install_map(
     repository: CollectionsRepository = request.app.state.collections_repository
     console = await repository.get_console(claims.sub, console_id)
     if console is None:
-        raise HTTPException(status_code=404, detail=CONSOLE_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=CONSOLE_NOT_FOUND_DETAIL)
     attached = [
         device
         for device in await repository.list_storage_devices(claims.sub)
@@ -417,7 +374,7 @@ async def get_console_install_map(
     )
 
 
-@router.put("/{console_id}/installs/{game_id}", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.put(CONSOLE_INSTALLS_GAME_PATH, responses=NOT_FOUND_RESPONSES)
 async def set_console_install(
     request: Request,
     console_id: str,
@@ -434,7 +391,7 @@ async def set_console_install(
     """
     repository: CollectionsRepository = request.app.state.collections_repository
     if await repository.get_console(claims.sub, console_id) is None:
-        raise HTTPException(status_code=404, detail=CONSOLE_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=CONSOLE_NOT_FOUND_DETAIL)
 
     await repository.set_console_install(console_id, game_id, body.installed)
     return ConsoleInstallResponse(console_id=console_id, game_id=game_id, installed=body.installed)

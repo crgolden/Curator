@@ -1,50 +1,38 @@
-"""The ``games.normalized_title`` key, shared by every catalog writer in this runtime."""
-
 from __future__ import annotations
 
 import re
 import unicodedata
 from collections.abc import Iterable
+from typing import Final
 
-_TRADEMARK_SYMBOLS = re.compile(r"[™®©]")
-_TRADEMARK_LETTERS = re.compile(r"TM\b")
-_EMPTY_PARENTHESES = re.compile(r"\(\s*\)")
-_WHITESPACE = re.compile(r"\s+")
-_NON_SPACING_MARK = "Mn"
+TRADEMARK_SYMBOLS: Final = "™®©"
+TRADEMARK_LETTERS: Final = "TM"
+SPACE: Final = " "
+COMPATIBILITY_DECOMPOSITION: Final = "NFKD"
+NON_SPACING_MARK: Final = "Mn"
+
+RE_TRADEMARK_SYMBOLS: Final = re.compile(f"[{TRADEMARK_SYMBOLS}]")
+RE_TRADEMARK_LETTERS: Final = re.compile(rf"{TRADEMARK_LETTERS}\b")
+RE_EMPTY_PARENTHESES: Final = re.compile(r"\(\s*\)")
+RE_WHITESPACE: Final = re.compile(r"\s+")
 
 
 def normalize_name(name: str | None) -> str | None:
-    """Return the display form of a vendor title, or ``None`` when nothing is left of it.
-
-    :param name: The title as the vendor published it.
-    """
-    if name is None or not name.strip():
+    if name is None:
         return None
-    decomposed = unicodedata.normalize("NFKD", name)
-    without_marks = "".join(char for char in decomposed if unicodedata.category(char) != _NON_SPACING_MARK)
-    stripped = _TRADEMARK_SYMBOLS.sub("", without_marks)
-    stripped = _TRADEMARK_LETTERS.sub("", stripped)
-    stripped = _EMPTY_PARENTHESES.sub("", stripped)
-    collapsed = _WHITESPACE.sub(" ", stripped).strip()
-    return collapsed or None
+    decomposed = unicodedata.normalize(COMPATIBILITY_DECOMPOSITION, name)
+    stripped = "".join(char for char in decomposed if unicodedata.category(char) != NON_SPACING_MARK)
+    for marker in (RE_TRADEMARK_SYMBOLS, RE_TRADEMARK_LETTERS, RE_EMPTY_PARENTHESES):
+        stripped = marker.sub("", stripped)
+    return RE_WHITESPACE.sub(SPACE, stripped).strip() or None
 
 
 def normalized_title(name: str) -> str:
-    """Return the ``games.normalized_title`` key for a display form :func:`normalize_name` produced.
-
-    :param name: A non-empty display form.
-    """
     return name.strip().lower()
 
 
 def edition_family(name: str, edition_keywords: Iterable[str]) -> str:
-    """Return the name with every ``edition_ranks`` keyword removed, the key ``Functions`` groups a
-    concept's products by (``CanonicalizationService.EditionFamily``).
-
-    :param name: A display form or a ``games.normalized_title`` key.
-    :param edition_keywords: The ``edition_ranks`` keywords, already lower-case.
-    """
     family = name.lower()
     for keyword in edition_keywords:
         family = family.replace(keyword, "")
-    return _WHITESPACE.sub(" ", family).strip()
+    return RE_WHITESPACE.sub(SPACE, family).strip()

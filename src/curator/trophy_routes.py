@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Coroutine
+from http import HTTPStatus
 from typing import Annotated, Any, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -16,10 +17,8 @@ from curator.deps import (
     require_preference,
 )
 from curator.openapi_responses import (
-    BEARER_ERROR_RESPONSES,
-    NOT_FOUND_RESPONSE,
-    UNAUTHORIZED_RESPONSE,
-    UNPROCESSABLE_RESPONSE,
+    NOT_FOUND_OR_UNPROCESSABLE_RESPONSES,
+    NOT_FOUND_RESPONSES,
 )
 from curator.psn.errors import PsnAuthError
 from curator.psn.identifiers import (
@@ -40,19 +39,26 @@ from curator.psn.trophy_cache import CachedTrophyClient
 from curator.psn.trophy_client import TrophyClient, TrophyClientFactory
 from curator.token_validation import TokenClaims
 
-router = APIRouter(prefix="/trophies", tags=["trophies"])
+TROPHIES_TAG: Final = "trophies"
+TROPHIES_TITLES_PATH: Final = "/trophies/titles"
+TROPHIES_SUMMARY_PATH: Final = "/trophies/summary"
+TROPHIES_TITLES_NP_COMMUNICATION_PATH: Final = TROPHIES_TITLES_PATH + "/{np_communication_id}"
+TROPHIES_TITLES_NP_COMMUNICATION_GROUPS_PATH: Final = TROPHIES_TITLES_NP_COMMUNICATION_PATH + "/groups"
+
+router = APIRouter(tags=[TROPHIES_TAG])
+
 
 _SUMMARY_DETAIL = "summary"
 _TITLES_DETAIL = "titles"
 
 LIMIT_PARAM: Final = "limit"
+DEFAULT_TITLES_LIMIT: Final = 100
+MAX_TITLES_LIMIT: Final = 500
 PLATFORM_PARAM: Final = "platform"
 GROUP_PARAM: Final = "group"
 
 
 class TrophyCountsResponse(BaseModel):
-    """A bronze/silver/gold/platinum trophy tally."""
-
     bronze: int
     silver: int
     gold: int
@@ -60,8 +66,6 @@ class TrophyCountsResponse(BaseModel):
 
 
 class TrophySummaryResponse(BaseModel):
-    """The ``GET /trophies/summary`` response body."""
-
     level: int
     progress: int
     tier: int
@@ -70,8 +74,6 @@ class TrophySummaryResponse(BaseModel):
 
 
 class TrophyTitleResponse(BaseModel):
-    """One game's trophy status, as returned by ``GET /trophies/titles``."""
-
     name: str | None
     np_communication_id: str | None
     platforms: list[str]
@@ -82,14 +84,10 @@ class TrophyTitleResponse(BaseModel):
 
 
 class TrophyTitlesResponse(BaseModel):
-    """The ``GET /trophies/titles`` response body."""
-
     titles: list[TrophyTitleResponse]
 
 
 class TrophyDetailResponse(BaseModel):
-    """A single trophy's definition merged with the caller's earned progress for it."""
-
     trophy_id: int | None
     name: str | None
     detail: str | None
@@ -103,14 +101,10 @@ class TrophyDetailResponse(BaseModel):
 
 
 class TitleTrophiesResponse(BaseModel):
-    """The ``GET /trophies/titles/{np_communication_id}`` response body."""
-
     trophies: list[TrophyDetailResponse]
 
 
 class TrophyGroupResponse(BaseModel):
-    """One trophy group within a title -- the base game or a single DLC/expansion."""
-
     group_id: str | None
     name: str | None
     detail: str | None
@@ -122,8 +116,6 @@ class TrophyGroupResponse(BaseModel):
 
 
 class TrophyGroupsResponse(BaseModel):
-    """The ``GET /trophies/titles/{np_communication_id}/groups`` response body."""
-
     title_name: str | None
     platforms: list[str]
     progress: int | None
@@ -133,7 +125,7 @@ class TrophyGroupsResponse(BaseModel):
     last_updated: str | None
 
 
-@router.get("/summary", responses={**BEARER_ERROR_RESPONSES, 401: UNAUTHORIZED_RESPONSE, 404: NOT_FOUND_RESPONSE})
+@router.get(TROPHIES_SUMMARY_PATH, responses=NOT_FOUND_RESPONSES)
 async def get_trophy_summary(
     request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> TrophySummaryResponse:
@@ -149,11 +141,11 @@ async def get_trophy_summary(
     return _summary_response(summary)
 
 
-@router.get("/titles", responses={**BEARER_ERROR_RESPONSES, 401: UNAUTHORIZED_RESPONSE, 404: NOT_FOUND_RESPONSE})
+@router.get(TROPHIES_TITLES_PATH, responses=NOT_FOUND_RESPONSES)
 async def get_trophy_titles(
     request: Request,
     claims: Annotated[TokenClaims, Depends(require_bearer)],
-    limit: Annotated[int, Query(ge=1, le=500, alias=LIMIT_PARAM)] = 100,
+    limit: Annotated[int, Query(ge=1, le=MAX_TITLES_LIMIT, alias=LIMIT_PARAM)] = DEFAULT_TITLES_LIMIT,
 ) -> TrophyTitlesResponse:
     """List the caller's games that have trophies, with per-game progress.
 
@@ -168,13 +160,8 @@ async def get_trophy_titles(
 
 
 @router.get(
-    "/titles/{np_communication_id}",
-    responses={
-        **BEARER_ERROR_RESPONSES,
-        401: UNAUTHORIZED_RESPONSE,
-        404: NOT_FOUND_RESPONSE,
-        422: UNPROCESSABLE_RESPONSE,
-    },
+    TROPHIES_TITLES_NP_COMMUNICATION_PATH,
+    responses=NOT_FOUND_OR_UNPROCESSABLE_RESPONSES,
 )
 async def get_title_trophies(
     request: Request,
@@ -201,13 +188,8 @@ async def get_title_trophies(
 
 
 @router.get(
-    "/titles/{np_communication_id}/groups",
-    responses={
-        **BEARER_ERROR_RESPONSES,
-        401: UNAUTHORIZED_RESPONSE,
-        404: NOT_FOUND_RESPONSE,
-        422: UNPROCESSABLE_RESPONSE,
-    },
+    TROPHIES_TITLES_NP_COMMUNICATION_GROUPS_PATH,
+    responses=NOT_FOUND_OR_UNPROCESSABLE_RESPONSES,
 )
 async def get_trophy_groups(
     request: Request,
@@ -236,22 +218,21 @@ async def _trophy_client(request: Request, claims: TokenClaims) -> TrophyClient 
     try:
         return await trophy_client_factory(claims.sub)
     except RuntimeError as exc:
-        raise HTTPException(status_code=404, detail=PREFERENCE_NOT_LINKED_DETAIL) from exc
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=PREFERENCE_NOT_LINKED_DETAIL) from exc
 
 
 def _valid(validator: Callable[[str], str], value: str) -> str:
     try:
         return validator(value)
     except InvalidPsnIdentifierError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=HTTPStatus.UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
 
 async def _call[T](method: Callable[..., Coroutine[Any, Any, T]], *args: Any, **kwargs: Any) -> T:
-    """Invoke a trophy-client method, translating ``PsnAuthError`` to a 401."""
     try:
         return await method(*args, **kwargs)
     except PsnAuthError as exc:
-        raise HTTPException(status_code=401, detail=PSN_AUTH_FAILED_DETAIL) from exc
+        raise HTTPException(status_code=HTTPStatus.UNAUTHORIZED, detail=PSN_AUTH_FAILED_DETAIL) from exc
 
 
 def _counts_response(counts: TrophyCounts) -> TrophyCountsResponse:

@@ -1,20 +1,16 @@
-"""Anonymous PlayStation Store catalog client (``web.np.playstation.com``).
-
-See ``AGENTS/REPOS/Curator.md`` for why this gateway is distinct from the authenticated one the rest of
-:mod:`curator.psn` uses.
-"""
-
 from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from http import HTTPStatus
 from typing import Any, Final
 
 import httpx
 
-from curator.psn._graphql import DATA_KEY, ERRORS_KEY, MESSAGE_KEY, persisted_query_params
+from curator.logger_name import CURATOR_LOGGER_NAME
+from curator.psn._graphql import DATA_KEY, ERRORS_KEY, MESSAGE_KEY, UNKNOWN_ERROR_DETAIL, persisted_query_params
 from curator.psn._media import cover_image_url
 from curator.psn._product_node import (
     BASE_PRICE_KEY,
@@ -30,11 +26,43 @@ from curator.psn._product_node import (
     PLATFORMS_KEY,
     PRICE_KEY,
 )
+from curator.query_params import NO_OFFSET
 
-logger = logging.getLogger("curator")
+logger = logging.getLogger(CURATOR_LOGGER_NAME)
 
-CATEGORY_GRID_RETRIEVE_OPERATION = "categoryGridRetrieve"
-"""The persisted operation's name, which is also the key its result sits under in ``data``."""
+DEFAULT_PAGE_SIZE: Final = 100
+CENSUS_PAGE_SIZE: Final = 1
+DEFAULT_LOCALE: Final = "en-US"
+LOGGED_HASH_LENGTH: Final = 12
+FILTER_SEPARATOR: Final = ":"
+
+HASH_REJECTED_MESSAGE: Final = "Store persisted-query hash %s rejected; trying the next candidate"
+NO_HASH_MESSAGE: Final = "No persisted-query hash is configured for categoryGridRetrieve."
+SERVER_ERROR_MESSAGE: Final = "PlayStation Store returned {status_code}."
+FILTER_VALUE_MISSING_MESSAGE: Final = (
+    "PlayStation Store cannot honor filter '{filter_expression}' on category {category_id}: "
+    "that category publishes no '{facet_key}' value for facet '{facet_name}' (it offers "
+    "{offered}). Filtering on it returns nothing, which would otherwise end the walk "
+    "immediately and look like success."
+)
+FILTER_IGNORED_MESSAGE: Final = (
+    "PlayStation Store ignored filter '{filter_expression}' on category {category_id}: the "
+    "category reports {expected} products for that facet but the filtered query returned "
+    "{total_count}. The gateway answers 200 for a filter it does not honor, so this is "
+    "checked rather than trusted."
+)
+HASH_NOT_WHITELISTED_MESSAGE: Final = (
+    "The persisted-query hash for '{operation_name}' is no longer whitelisted by the PlayStation "
+    "Store; refresh it from the store site's own network traffic and update this client. "
+    "Gateway said: {detail}"
+)
+HASH_NOT_FOUND_MESSAGE: Final = (
+    "The PlayStation Store no longer knows the persisted-query hash for '{operation_name}'; refresh "
+    "it from the store site's own network traffic. Gateway said: {detail}"
+)
+OPERATION_FAILED_MESSAGE: Final = "PlayStation Store '{operation_name}' failed: {detail}"
+
+CATEGORY_GRID_RETRIEVE_OPERATION: Final = "categoryGridRetrieve"
 
 PAGE_ARGS_VARIABLE: Final = "pageArgs"
 SORT_BY_VARIABLE: Final = "sortBy"
@@ -46,7 +74,7 @@ SORT_FIELD_KEY: Final = "name"
 IS_ASCENDING_KEY: Final = "isAscending"
 PRODUCT_RELEASE_DATE_SORT_FIELD: Final = "productReleaseDate"
 
-INSERTION_IMMUNE_SORT = {SORT_FIELD_KEY: PRODUCT_RELEASE_DATE_SORT_FIELD, IS_ASCENDING_KEY: True}
+INSERTION_IMMUNE_SORT: Final = {SORT_FIELD_KEY: PRODUCT_RELEASE_DATE_SORT_FIELD, IS_ASCENDING_KEY: True}
 
 LOCALE_OVERRIDE_HEADER: Final = "x-psn-store-locale-override"
 APOLLO_REQUIRE_PREFLIGHT_HEADER: Final = "apollo-require-preflight"
@@ -65,48 +93,38 @@ FACET_VALUE_KEY_KEY: Final = "key"
 FACET_VALUE_COUNT_KEY: Final = "count"
 
 NOT_WHITELISTED_MARKER: Final = "not whitelisted"
-"""The phrase the gateway's rejection of an unregistered persisted-query hash carries, matched lower-cased."""
 
 EXTENSIONS_KEY: Final = "extensions"
 CODE_KEY: Final = "code"
 PERSISTED_QUERY_NOT_FOUND_CODE: Final = "PERSISTED_QUERY_NOT_FOUND"
 PERSISTED_QUERY_NOT_FOUND_MESSAGE: Final = "PersistedQueryNotFound"
 
-CLASSIFICATION_FACET = "storeDisplayClassification"
+CLASSIFICATION_FACET: Final = "storeDisplayClassification"
 
-PRODUCT_GENRES_FACET = "productGenres"
+PRODUCT_GENRES_FACET: Final = "productGenres"
 
-PS4_GAMES_CATEGORY_ID = "44d8bb20-653e-431e-8ad0-c0a365f68d2f"
+PS4_GAMES_CATEGORY_ID: Final = "44d8bb20-653e-431e-8ad0-c0a365f68d2f"
 
-FULL_GAME_FACET_KEY = "FULL_GAME"
+FULL_GAME_FACET_KEY: Final = "FULL_GAME"
 
-FULL_GAME_FILTER = f"{CLASSIFICATION_FACET}:{FULL_GAME_FACET_KEY}"
-
-
-class StoreCatalogError(Exception):
-    """Raised on a store-gateway response the caller cannot use."""
+FULL_GAME_FILTER: Final = f"{CLASSIFICATION_FACET}{FILTER_SEPARATOR}{FULL_GAME_FACET_KEY}"
 
 
-class StoreQueryRotatedError(StoreCatalogError):
-    """Raised when the gateway no longer whitelists the persisted-query hash."""
+class StoreCatalogError(Exception): ...
 
 
-class StoreFilterIgnoredError(StoreCatalogError):
-    """Raised when a requested ``filterBy`` provably did not take effect."""
+class StoreQueryRotatedError(StoreCatalogError): ...
 
 
-FULL_GAME_CLASSIFICATION = "Full Game"
+class StoreFilterIgnoredError(StoreCatalogError): ...
 
-_CENTS_PER_UNIT = Decimal(100)
+
+FULL_GAME_CLASSIFICATION: Final = "Full Game"
+
+_CENTS_PER_UNIT: Final = Decimal(100)
 
 
 def parse_price_cents(display_price: Any) -> int | None:
-    """Parse a storefront display price (``"$19.99"``, ``"$1,299.99"``) into whole cents.
-
-    :param display_price: The ``basePrice``/``discountedPrice`` string as the gateway sent it.
-    :returns: The amount in cents, or ``None`` for anything that is not a currency amount: ``"Free"``,
-        ``"Included"``, an absent value, or a string that does not parse as a decimal number.
-    """
     if not isinstance(display_price, str):
         return None
     digits = display_price.strip().lstrip("$").replace(",", "")
@@ -121,15 +139,6 @@ def parse_price_cents(display_price: Any) -> int | None:
 
 @dataclass(frozen=True, slots=True)
 class StorePrice:
-    """The ``price`` node of one product, parsed at walk time.
-
-    :param is_free: The gateway's ``isFree`` flag; ``None`` when the node omitted it.
-    :param tied_to_subscription: The gateway's ``isTiedToSubscription`` flag; ``None`` when omitted.
-    :param base_cents: ``basePrice`` in cents, or ``None`` when it is not a currency amount.
-    :param discounted_cents: ``discountedPrice`` in cents, or ``None`` when it is not a currency amount.
-    :param discount_text: The gateway's ``discountText`` (``"-65%"``), or ``None``.
-    """
-
     is_free: bool | None
     tied_to_subscription: bool | None
     base_cents: int | None
@@ -139,19 +148,6 @@ class StorePrice:
 
 @dataclass(frozen=True, slots=True)
 class StoreProduct:
-    """One product as the storefront lists it.
-
-    :param name: The storefront's own title, already trimmed, or ``None`` when the gateway published none
-        that can be used as a title. It is never a blank string: a product with nothing to be called is a
-        product the catalog cannot store, and saying so with ``None`` is what lets the repository skip it
-        instead of inserting a game named "".
-    :param raw: The whole product node as the gateway sent it. The named fields above are a convenience
-        projection over it, not the extent of what arrived: ``price``, ``sortingOptions``, ``skus`` and the
-        sibling ``concepts`` collection are all in this response and none of them has a column yet. Keeping
-        the node is what stops a later decision to use one of them costing a second full catalog walk --
-        see ``0047_psn_catalog_cache_raw.sql``.
-    """
-
     product_id: str
     name: str | None
     platforms: tuple[str, ...]
@@ -163,18 +159,11 @@ class StoreProduct:
 
     @property
     def is_full_game(self) -> bool:
-        """Whether this is a game rather than an add-on, per the storefront's own classification."""
         return self.classification == FULL_GAME_CLASSIFICATION
 
 
 @dataclass(frozen=True, slots=True)
 class StoreCategoryPage:
-    """One page of a category walk. Terminate on :attr:`is_last`, not on :attr:`total_count`.
-
-    :param reporting_name: The gateway's own ``reportingName`` for the category, or ``None`` when the
-        response carried none.
-    """
-
     products: tuple[StoreProduct, ...]
     total_count: int
     offset: int
@@ -183,19 +172,13 @@ class StoreCategoryPage:
 
 
 class StoreCatalogClient:
-    """Reads the public PlayStation Store catalog. Anonymous -- no PSN token, no API key.
-
-    :param client: The HTTP client to call through.
-    :param locale: The storefront locale to read, e.g. ``"en-US"``.
-    """
-
     def __init__(
         self,
         client: httpx.AsyncClient,
         *,
         endpoint: str,
         query_hashes: Sequence[str],
-        locale: str = "en-US",
+        locale: str = DEFAULT_LOCALE,
     ) -> None:
         self._client = client
         self._endpoint = endpoint
@@ -203,19 +186,8 @@ class StoreCatalogClient:
         self._locale = locale
 
     async def category_page(
-        self, category_id: str, *, offset: int = 0, size: int = 100, filter_by: Sequence[str] = ()
+        self, category_id: str, *, offset: int = NO_OFFSET, size: int = DEFAULT_PAGE_SIZE, filter_by: Sequence[str] = ()
     ) -> StoreCategoryPage:
-        """Fetch one page of a storefront category, trying each configured hash in turn.
-
-        :param category_id: The storefront category id to walk.
-        :param offset: How many products to skip.
-        :param size: Page size.
-        :param filter_by: Storefront facet filters as ``"facetName:FACET_KEY"`` strings, e.g.
-            :data:`FULL_GAME_FILTER`. Each is verified against the response's own facet census.
-        :raises StoreQueryRotatedError: If *every* configured hash is rejected as no longer whitelisted.
-        :raises StoreFilterIgnoredError: If a requested filter did not take effect.
-        :raises StoreCatalogError: On any other unusable response.
-        """
         grid = await self._retrieve_grid(category_id, offset=offset, size=size, filter_by=tuple(filter_by))
         page_info = grid.get(PAGE_INFO_KEY) or {}
         total_count = int(page_info.get(TOTAL_COUNT_KEY) or 0)
@@ -230,18 +202,7 @@ class StoreCatalogClient:
         )
 
     async def facet_census(self, category_id: str, facet_name: str) -> dict[str, int] | None:
-        """Read one facet's whole published vocabulary and per-key counts in a single page request.
-
-        The census is computed by the gateway over the entire category, not over the page, so ``size=1``
-        returns the same census a full page would.
-
-        :param category_id: The storefront category to read.
-        :param facet_name: The facet to census, e.g. ``"productGenres"``.
-        :returns: ``{facetKey: count}``, or ``None`` if this category publishes no such facet.
-        :raises StoreQueryRotatedError: If *every* configured hash is rejected as no longer whitelisted.
-        :raises StoreCatalogError: On any other unusable response.
-        """
-        grid = await self._retrieve_grid(category_id, offset=0, size=1, filter_by=())
+        grid = await self._retrieve_grid(category_id, offset=NO_OFFSET, size=CENSUS_PAGE_SIZE, filter_by=())
         return _facet_census(grid, facet_name)
 
     async def _retrieve_grid(
@@ -255,9 +216,9 @@ class StoreCatalogClient:
                 )
             except StoreQueryRotatedError as error:
                 rotated = error
-                logger.warning("Store persisted-query hash %s rejected; trying the next candidate", sha256_hash[:12])
+                logger.warning(HASH_REJECTED_MESSAGE, sha256_hash[:LOGGED_HASH_LENGTH])
 
-        raise rotated or StoreQueryRotatedError("No persisted-query hash is configured for categoryGridRetrieve.")
+        raise rotated or StoreQueryRotatedError(NO_HASH_MESSAGE)
 
     async def _request_grid(
         self, category_id: str, *, offset: int, size: int, sha256_hash: str, filter_by: tuple[str, ...]
@@ -278,8 +239,8 @@ class StoreCatalogClient:
         }
 
         response = await self._client.get(self._endpoint, params=params, headers=headers)
-        if response.status_code >= 500:
-            raise StoreCatalogError(f"PlayStation Store returned {response.status_code}.")
+        if response.status_code >= HTTPStatus.INTERNAL_SERVER_ERROR:
+            raise StoreCatalogError(SERVER_ERROR_MESSAGE.format(status_code=response.status_code))
 
         payload: dict[str, Any] = response.json()
         _raise_for_store_errors(payload, operation_name)
@@ -289,7 +250,6 @@ class StoreCatalogClient:
 
 
 def _facet_census(grid: dict[str, Any], facet_name: str) -> dict[str, int] | None:
-    """Return ``{facetKey: count}`` for one facet, or ``None`` if this category doesn't publish it."""
     for facet in grid.get(FACET_OPTIONS_KEY) or []:
         if facet.get(FACET_NAME_KEY) == facet_name:
             return {
@@ -303,53 +263,48 @@ def _facet_census(grid: dict[str, Any], facet_name: str) -> dict[str, int] | Non
 def _raise_for_ignored_filters(
     grid: dict[str, Any], filter_by: tuple[str, ...], total_count: int, category_id: str
 ) -> None:
-    """Verify each requested filter narrowed the result to that facet's own count.
-
-    A category publishing no census for the facet is allowed through unchecked.
-    """
     for filter_expression in filter_by:
-        facet_name, _, facet_key = filter_expression.partition(":")
+        facet_name, _, facet_key = filter_expression.partition(FILTER_SEPARATOR)
         census = _facet_census(grid, facet_name)
         if census is None:
             continue
 
         if facet_key not in census:
             raise StoreFilterIgnoredError(
-                f"PlayStation Store cannot honour filter '{filter_expression}' on category {category_id}: "
-                f"that category publishes no '{facet_key}' value for facet '{facet_name}' (it offers "
-                f"{sorted(census)}). Filtering on it returns nothing, which would otherwise end the walk "
-                f"immediately and look like success."
+                FILTER_VALUE_MISSING_MESSAGE.format(
+                    filter_expression=filter_expression,
+                    category_id=category_id,
+                    facet_key=facet_key,
+                    facet_name=facet_name,
+                    offered=sorted(census),
+                )
             )
 
         expected = census[facet_key]
         if expected != total_count:
             raise StoreFilterIgnoredError(
-                f"PlayStation Store ignored filter '{filter_expression}' on category {category_id}: the "
-                f"category reports {expected} products for that facet but the filtered query returned "
-                f"{total_count}. The gateway answers 200 for a filter it does not honour, so this is "
-                f"checked rather than trusted."
+                FILTER_IGNORED_MESSAGE.format(
+                    filter_expression=filter_expression,
+                    category_id=category_id,
+                    expected=expected,
+                    total_count=total_count,
+                )
             )
 
 
 def _raise_for_store_errors(payload: dict[str, Any], operation_name: str) -> None:
-    """Translate the gateway's two distinct failure shapes into typed errors."""
     message = payload.get(MESSAGE_KEY)
     if isinstance(message, str) and NOT_WHITELISTED_MARKER in message.lower():
         raise StoreQueryRotatedError(
-            f"The persisted-query hash for '{operation_name}' is no longer whitelisted by the PlayStation "
-            f"Store; refresh it from the store site's own network traffic and update this client. "
-            f"Gateway said: {message.strip()}"
+            HASH_NOT_WHITELISTED_MESSAGE.format(operation_name=operation_name, detail=message.strip())
         )
 
     errors = payload.get(ERRORS_KEY)
     if errors:
-        detail = str(errors[0].get(MESSAGE_KEY, "unknown error")).strip()
+        detail = str(errors[0].get(MESSAGE_KEY, UNKNOWN_ERROR_DETAIL)).strip()
         if any(_is_persisted_query_not_found(error) for error in errors):
-            raise StoreQueryRotatedError(
-                f"The PlayStation Store no longer knows the persisted-query hash for '{operation_name}'; refresh "
-                f"it from the store site's own network traffic. Gateway said: {detail}"
-            )
-        raise StoreCatalogError(f"PlayStation Store '{operation_name}' failed: {detail}")
+            raise StoreQueryRotatedError(HASH_NOT_FOUND_MESSAGE.format(operation_name=operation_name, detail=detail))
+        raise StoreCatalogError(OPERATION_FAILED_MESSAGE.format(operation_name=operation_name, detail=detail))
 
 
 def _is_persisted_query_not_found(error: Mapping[str, Any]) -> bool:

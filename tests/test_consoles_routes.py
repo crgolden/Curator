@@ -1,8 +1,3 @@
-"""Tests for POST/GET/PATCH/DELETE /consoles and PUT/GET /consoles/{console_id}/installs, using
-create_app() with a fake CollectionsRepository -- including the ownership checks that keep one user from
-reading/writing another user's console.
-"""
-
 from __future__ import annotations
 
 import random
@@ -21,14 +16,11 @@ from curator.collections.console_model_defaults import (
     PLATFORM_FALLBACK_GB,
     UNKNOWN_PLATFORM_FALLBACK_GB,
 )
-from curator.collections.repository import STORAGE_KIND_M2, STORAGE_KIND_USB, StorageDevice, UserConsole
+from curator.collections.repository import StorageDevice, StorageDeviceKind, UserConsole
 from curator.consoles_routes import (
-    DEVICE_LINK_DEACTIVATED,
-    DEVICE_LINK_LINKED,
-    DEVICE_LINK_MISSING,
-    DEVICE_LINK_NOT_CHECKED,
     AttachedStorageDeviceInstalls,
     ConsoleDeviceLinkResponse,
+    ConsoleDeviceLinkState,
     ConsoleInstallMapResponse,
     ConsoleInstallRequest,
     ConsoleInstallResponse,
@@ -39,19 +31,9 @@ from curator.consoles_routes import (
 )
 from curator.persistence.crypto import TokenCrypto
 from curator.psn.models import AccountDevice
-from curator.psn.title_platform import PS1, PS2, PS3, PS5, PSP, PSVITA
+from curator.psn.title_platform import ConsolePlatform
 from curator.storage_devices_routes import storage_device_response
-from test_routes import (
-    FakeAgentFactory,
-    FakeRepository,
-    FakeTokenValidator,
-    _bearer,
-    _claims,
-    _make_settings,
-    _path,
-    _seed_link,
-)
-from test_values import (
+from curator.testing.generated import (
     lowercase_token,
     new_console_id,
     new_device_id,
@@ -63,16 +45,23 @@ from test_values import (
     new_storage_device_id,
     new_utc_instant,
 )
+from test_routes import (
+    FakeAgentFactory,
+    FakeRepository,
+    FakeTokenValidator,
+    _bearer,
+    _claims,
+    _make_settings,
+    _path,
+    _seed_link,
+)
 
 _CONSOLE_LIST = TypeAdapter(list[ConsoleResponse])
 
+FIRST_TO_FILL = 0
+
 
 class FakeCollectionsRepository:
-    """Tracks console ownership separately from ``UserConsole`` itself -- the real dataclass has no
-    ``identity_sub`` field (the real query already scopes by it in SQL), so this fake keeps
-    ``console_id -> identity_sub`` alongside ``console_id -> UserConsole`` rather than smuggling an extra
-    attribute onto a frozen, slotted dataclass."""
-
     def __init__(self, consoles=None, owners=None, storage_devices=None):
         self._consoles: dict[str, UserConsole] = {c.console_id: c for c in (consoles or [])}
         self._owners: dict[str, str] = dict(owners or {})
@@ -113,10 +102,10 @@ class FakeCollectionsRepository:
         name,
         platform,
         raw_capacity_gb,
-        update_buffer_gb=0.0,
-        routing_genres=(),
-        fill_order=0,
-        model=None,
+        update_buffer_gb,
+        routing_genres,
+        fill_order,
+        model,
     ):
         console_id = new_console_id()
         console = UserConsole(
@@ -181,10 +170,10 @@ class FakeCollectionsRepository:
 class FakeDevicesClient:
     def __init__(self, devices):
         self._devices = list(devices)
-        self.calls = 0
+        self.asked = False
 
     async def devices(self):
-        self.calls += 1
+        self.asked = True
         return list(self._devices)
 
 
@@ -205,7 +194,7 @@ class _Caller:
 def _device(device_id, *, deactivation_date=None):
     return AccountDevice(
         device_id=device_id,
-        device_type=PS5,
+        device_type=ConsolePlatform.PS5,
         device_name=new_game_title(),
         activation_type=lowercase_token().upper(),
         activation_date=new_utc_instant().isoformat(),
@@ -237,11 +226,11 @@ def _console(console_id):
     return UserConsole(
         console_id=console_id,
         name=lowercase_token(),
-        platform=PS5,
+        platform=ConsolePlatform.PS5,
         raw_capacity_gb=new_size_gb(),
-        update_buffer_gb=0.0,
+        update_buffer_gb=new_size_gb(),
         routing_genres=(),
-        fill_order=0,
+        fill_order=FIRST_TO_FILL,
     )
 
 
@@ -293,7 +282,7 @@ def _install_map_path(client: TestClient, console_id: str) -> str:
     return _path(client, consoles_routes.get_console_install_map, console_id=console_id)
 
 
-def _storage_device(owner_sub: str, console_id: str | None, kind=STORAGE_KIND_USB) -> StorageDevice:
+def _storage_device(owner_sub: str, console_id: str | None, kind=StorageDeviceKind.USB) -> StorageDevice:
     return StorageDevice(
         device_id=new_storage_device_id(),
         identity_sub=owner_sub,
@@ -301,7 +290,7 @@ def _storage_device(owner_sub: str, console_id: str | None, kind=STORAGE_KIND_US
         name=lowercase_token(),
         kind=kind,
         capacity_gb=new_size_gb(),
-        buffer_gb=0.0,
+        buffer_gb=new_size_gb(),
     )
 
 
@@ -325,7 +314,7 @@ def test_requires_bearer_token():
 def test_creates_a_console():
     caller = _Caller()
     client = _build(caller)
-    requested = ConsoleRequest(name=lowercase_token(), platform=PS5, raw_capacity_gb=new_size_gb())
+    requested = ConsoleRequest(name=lowercase_token(), platform=ConsolePlatform.PS5, raw_capacity_gb=new_size_gb())
 
     response = client.post(
         _path(client, consoles_routes.create_console), json=requested.model_dump(), headers=_bearer(caller.token)
@@ -334,7 +323,7 @@ def test_creates_a_console():
     assert response.status_code == HTTPStatus.CREATED
     created = ConsoleResponse.model_validate(response.json())
     assert created.name == requested.name
-    assert created.platform == PS5
+    assert created.platform == ConsolePlatform.PS5
     assert created.effective_capacity_gb == requested.raw_capacity_gb
 
 
@@ -342,7 +331,7 @@ def test_creates_a_console_with_no_capacity_using_a_known_model_default():
     caller = _Caller()
     client = _build(caller)
     model = random.choice(list(MODEL_CAPACITY_GB))
-    requested = ConsoleRequest(name=lowercase_token(), platform=PS5, model=model)
+    requested = ConsoleRequest(name=lowercase_token(), platform=ConsolePlatform.PS5, model=model)
 
     response = client.post(
         _path(client, consoles_routes.create_console), json=requested.model_dump(), headers=_bearer(caller.token)
@@ -357,7 +346,7 @@ def test_creates_a_console_with_no_capacity_using_a_known_model_default():
 def test_creates_a_console_with_no_capacity_and_no_model_using_the_platform_fallback():
     caller = _Caller()
     client = _build(caller)
-    requested = ConsoleRequest(name=lowercase_token(), platform=PS5)
+    requested = ConsoleRequest(name=lowercase_token(), platform=ConsolePlatform.PS5)
 
     response = client.post(
         _path(client, consoles_routes.create_console), json=requested.model_dump(), headers=_bearer(caller.token)
@@ -365,7 +354,7 @@ def test_creates_a_console_with_no_capacity_and_no_model_using_the_platform_fall
 
     assert response.status_code == HTTPStatus.CREATED
     created = ConsoleResponse.model_validate(response.json())
-    assert created.raw_capacity_gb == PLATFORM_FALLBACK_GB[PS5]
+    assert created.raw_capacity_gb == PLATFORM_FALLBACK_GB[ConsolePlatform.PS5]
     assert created.capacity_is_default is True
     assert created.model is None
 
@@ -373,7 +362,7 @@ def test_creates_a_console_with_no_capacity_and_no_model_using_the_platform_fall
 def test_creates_a_console_with_explicit_capacity_is_never_flagged_as_default():
     caller = _Caller()
     client = _build(caller)
-    requested = ConsoleRequest(name=lowercase_token(), platform=PS5, raw_capacity_gb=new_size_gb())
+    requested = ConsoleRequest(name=lowercase_token(), platform=ConsolePlatform.PS5, raw_capacity_gb=new_size_gb())
 
     response = client.post(
         _path(client, consoles_routes.create_console), json=requested.model_dump(), headers=_bearer(caller.token)
@@ -395,7 +384,9 @@ def test_a_linked_device_psn_lists_as_deactivated_reports_device_deactivated():
 
     device_link = _listed_device_link(client, caller)
 
-    assert device_link == ConsoleDeviceLinkResponse(device_id=device_id, state=DEVICE_LINK_DEACTIVATED)
+    assert device_link == ConsoleDeviceLinkResponse(
+        device_id=device_id, state=ConsoleDeviceLinkState.DEVICE_DEACTIVATED
+    )
 
 
 def test_a_linked_device_psn_no_longer_lists_reports_device_missing_and_keeps_the_link():
@@ -407,8 +398,8 @@ def test_a_linked_device_psn_no_longer_lists_reports_device_missing_and_keeps_th
 
     device_link = _listed_device_link(client, caller)
 
-    assert device_link == ConsoleDeviceLinkResponse(device_id=device_id, state=DEVICE_LINK_MISSING)
-    assert repo.device_links == links_before, "the server never deletes the mapping"
+    assert device_link == ConsoleDeviceLinkResponse(device_id=device_id, state=ConsoleDeviceLinkState.DEVICE_MISSING)
+    assert repo.device_links == links_before
 
 
 def test_a_linked_device_psn_still_lists_reports_linked():
@@ -419,7 +410,7 @@ def test_a_linked_device_psn_still_lists_reports_linked():
 
     device_link = _listed_device_link(client, caller)
 
-    assert device_link == ConsoleDeviceLinkResponse(device_id=device_id, state=DEVICE_LINK_LINKED)
+    assert device_link == ConsoleDeviceLinkResponse(device_id=device_id, state=ConsoleDeviceLinkState.LINKED)
     assert client.app.state.audit_repository.outcomes == [(ACTION_DEVICE_LINK_CHECK, OUTCOME_COMPLETED)]
 
 
@@ -435,7 +426,7 @@ def test_a_device_link_check_is_not_sent_when_its_history_row_cannot_be_written(
     with pytest.raises(RuntimeError):
         client.get(consoles_path, headers=headers)
 
-    assert devices.calls == 0
+    assert devices.asked is False
 
 
 def test_harvest_devices_off_reports_not_checked_and_makes_no_psn_call():
@@ -446,8 +437,8 @@ def test_harvest_devices_off_reports_not_checked_and_makes_no_psn_call():
 
     device_link = _listed_device_link(client, caller)
 
-    assert device_link == ConsoleDeviceLinkResponse(device_id=device_id, state=DEVICE_LINK_NOT_CHECKED)
-    assert devices.calls == 0
+    assert device_link == ConsoleDeviceLinkResponse(device_id=device_id, state=ConsoleDeviceLinkState.NOT_CHECKED)
+    assert devices.asked is False
 
 
 def test_an_unlinked_console_carries_no_device_link_and_costs_no_psn_call():
@@ -458,7 +449,7 @@ def test_an_unlinked_console_carries_no_device_link_and_costs_no_psn_call():
     device_link = _listed_device_link(client, caller)
 
     assert device_link is None
-    assert devices.calls == 0
+    assert devices.asked is False
 
 
 def test_get_console_never_reports_capacity_as_default_even_if_it_was_originally():
@@ -483,10 +474,11 @@ def test_create_console_rejects_unknown_platform():
     assert response.status_code == HTTPStatus.BAD_REQUEST
 
 
-@pytest.mark.parametrize("platform", [PS3, PSVITA, PSP, PS2, PS1])
+@pytest.mark.parametrize(
+    "platform",
+    [ConsolePlatform.PS3, ConsolePlatform.PSVITA, ConsolePlatform.PSP, ConsolePlatform.PS2, ConsolePlatform.PS1],
+)
 def test_create_console_accepts_every_platform_the_platforms_table_carries(platform):
-    """user_consoles.platform stopped being a two-value CHECK in 0032 and became a foreign key to a
-    seven-row reference table. The route kept rejecting five of them."""
     caller = _Caller()
     client = _build(caller)
     requested = ConsoleRequest(name=lowercase_token(), platform=platform, raw_capacity_gb=new_size_gb())
@@ -500,11 +492,9 @@ def test_create_console_accepts_every_platform_the_platforms_table_carries(platf
 
 
 def test_a_console_on_a_platform_with_no_published_capacity_is_flagged_rather_than_refused():
-    """default_capacity_gb has published usable-storage figures for PS5 and PS4 models only. WP3's rule is
-    'never refuse the edit, flag loudly' -- capacity_is_default is that flag."""
     caller = _Caller()
     client = _build(caller)
-    requested = ConsoleRequest(name=lowercase_token(), platform=PS3)
+    requested = ConsoleRequest(name=lowercase_token(), platform=ConsolePlatform.PS3)
 
     response = client.post(
         _path(client, consoles_routes.create_console), json=requested.model_dump(), headers=_bearer(caller.token)
@@ -552,7 +542,7 @@ def test_patches_a_console():
     assert response.status_code == HTTPStatus.OK
     patched = ConsoleResponse.model_validate(response.json())
     assert patched.name == new_name
-    assert patched.platform == PS5
+    assert patched.platform == ConsolePlatform.PS5
 
 
 def test_patch_console_404s_for_another_users_console():
@@ -673,7 +663,7 @@ def test_install_map_returns_the_console_installs_and_each_attached_device_with_
     caller = _Caller()
     console_id = new_console_id()
     other_console_id = new_console_id()
-    m2_drive = _storage_device(caller.sub, console_id, kind=STORAGE_KIND_M2)
+    m2_drive = _storage_device(caller.sub, console_id, kind=StorageDeviceKind.M2)
     usb_drive = _storage_device(caller.sub, console_id)
     drive_on_another_console = _storage_device(caller.sub, other_console_id)
     detached_drive = _storage_device(caller.sub, None)

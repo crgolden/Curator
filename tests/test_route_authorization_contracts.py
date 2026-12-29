@@ -1,24 +1,7 @@
-"""Tests for cross-cutting behavioral contracts that used to live only in route module docstrings:
-
-* a collection run never writes console/storage-device install state (``curator.consoles_routes``,
-  ``curator.storage_devices_routes``);
-* deleting an enrichment key skips PSN re-verification, unlike unlinking PSN
-  (``curator.enrichment_keys_routes``, ``curator.psn_routes``);
-* moving a storage device between consoles touches only ``storage_devices`` in SQL, never
-  ``storage_device_installs`` (``curator.collections.repository``).
-
-Fixture conventions match the sibling route test files: hand-written fakes wired through
-``create_app()``, no ``unittest.mock``. The storage-device-reattachment test asserts against the real
-``CollectionsRepository`` SQL (via ``test_collections_repository``'s fake ``psycopg_pool`` objects) rather
-than a route-level fake, because the route-level fake for that method never touches install rows regardless
-of what the real SQL does.
-"""
-
 from __future__ import annotations
 
 import random
 from http import HTTPStatus
-from typing import get_args
 
 from fastapi.testclient import TestClient
 
@@ -26,9 +9,28 @@ from curator import collections_routes, enrichment_keys_routes, psn_routes
 from curator.app import create_app
 from curator.collections.collection_orchestrator import CollectionResult
 from curator.collections.game_candidate import GameCandidate
-from curator.collections.repository import STORAGE_KIND_USB, CollectionsRepository
+from curator.collections.repository import (
+    GET_STORAGE_DEVICE_SQL,
+    SET_STORAGE_DEVICE_ATTACHMENT_SQL,
+    CollectionsRepository,
+    StorageDeviceKind,
+)
 from curator.enrichment_keys_routes import Provider
 from curator.persistence.crypto import TokenCrypto
+from curator.testing.generated import (
+    lowercase_token,
+    new_console_id,
+    new_definition_id,
+    new_game_id,
+    new_game_title,
+    new_genre_name,
+    new_identity_sub,
+    new_opaque_token,
+    new_review_score,
+    new_size_gb,
+    new_small_count,
+    new_storage_device_id,
+)
 from test_collections_repository import FakePool
 from test_collections_routes import FakeCatalogRepository, FakeOrchestrator, _definition
 from test_collections_routes import FakeCollectionsRepository as _RunCollectionsRepository
@@ -48,28 +50,9 @@ from test_routes import (
     _path,
     _seed_link,
 )
-from test_values import (
-    lowercase_token,
-    new_console_id,
-    new_definition_id,
-    new_game_id,
-    new_game_title,
-    new_genre_name,
-    new_identity_sub,
-    new_opaque_token,
-    new_review_score,
-    new_size_gb,
-    new_small_count,
-    new_storage_device_id,
-)
 
 
 class _InstallTrackingCollectionsRepository(_RunCollectionsRepository):
-    """Adds console/storage-device install-state recording to the collections-run fake, so a run's
-    handler can be asserted to never touch either -- an auto-carry regression would show up as a call
-    recorded here.
-    """
-
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.set_console_install_calls: list[tuple[str, str, bool]] = []
@@ -133,9 +116,7 @@ async def test_the_install_tracking_fake_records_calls_unlike_a_collection_run()
     await collections_repository.set_console_install(console_id, game_id, True)
     await collections_repository.set_storage_device_install(device_id, game_id, True)
 
-    assert collections_repository.set_console_install_calls == [(console_id, game_id, True)], (
-        "the collection-run test asserts these are empty, which would pass against a fake that recorded nothing at all"
-    )
+    assert collections_repository.set_console_install_calls == [(console_id, game_id, True)]
     assert collections_repository.set_storage_device_install_calls == [(device_id, game_id, True)]
 
 
@@ -160,7 +141,7 @@ def test_deleting_an_enrichment_key_does_not_reverify_the_psn_link():
     client = TestClient(app)
 
     response = client.delete(
-        _path(client, enrichment_keys_routes.delete_enrichment_key, provider=random.choice(get_args(Provider))),
+        _path(client, enrichment_keys_routes.delete_enrichment_key, provider=random.choice(list(Provider))),
         headers=_bearer(token),
     )
 
@@ -169,8 +150,6 @@ def test_deleting_an_enrichment_key_does_not_reverify_the_psn_link():
 
 
 def test_unlinking_psn_does_reverify_the_link_unlike_deleting_a_key():
-    """The discriminating control for the test above: without it, asserting ``calls == []`` for the key
-    delete would pass vacuously even with the assertion backwards."""
     sub = new_identity_sub()
     repo = FakeRepository()
     crypto = TokenCrypto(TokenCrypto.generate_key())
@@ -202,17 +181,16 @@ async def test_moving_a_storage_device_between_consoles_touches_only_the_storage
     device_id = new_storage_device_id()
     console_id = new_console_id()
     capacity_gb = new_size_gb()
-    pool = FakePool(fetchone_results=[(device_id, console_id, lowercase_token(), STORAGE_KIND_USB, capacity_gb, 0.0)])
+    pool = FakePool(
+        fetchone_results=[(device_id, console_id, lowercase_token(), StorageDeviceKind.USB, capacity_gb, new_size_gb())]
+    )
     repo = CollectionsRepository(pool)
 
     device = await repo.set_storage_device_attachment(identity_sub, device_id, console_id)
 
     assert device is not None
     assert device.console_id == console_id
-    assert len(pool.connections) == 2, "one connection for the UPDATE, one for the follow-up read"
-    executed_sql = [sql for conn in pool.connections for sql, _params in conn.executed]
-    assert len(executed_sql) == 2
-    assert "UPDATE storage_devices" in executed_sql[0]
-    assert "FROM storage_devices" in executed_sql[1]
-    assert "storage_device_installs" not in executed_sql[0]
-    assert "storage_device_installs" not in executed_sql[1]
+    assert [call for conn in pool.connections for call in conn.executed] == [
+        (SET_STORAGE_DEVICE_ATTACHMENT_SQL, (console_id, identity_sub, device_id)),
+        (GET_STORAGE_DEVICE_SQL, (identity_sub, device_id)),
+    ]

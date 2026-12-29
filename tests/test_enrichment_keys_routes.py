@@ -1,11 +1,8 @@
-"""Tests for GET/PUT/DELETE /me/enrichment-keys -- create_app wired with a hand-written
-FakeEnrichmentKeysRepository, same DI-seam style as test_preferences_routes.py.
-"""
-
 from __future__ import annotations
 
 import logging
 from datetime import datetime
+from http import HTTPStatus
 
 import httpx
 from fastapi.testclient import TestClient
@@ -15,13 +12,20 @@ from curator.app import create_app
 from curator.audit.repository import ACTION_ENRICHMENT_KEY_ADDED, ACTION_ENRICHMENT_KEY_REMOVED
 from curator.enrichment.rawg_client import REDACTED_PLACEHOLDER
 from curator.enrichment_keys_routes import (
-    OPENCRITIC_PROVIDER,
-    RAWG_PROVIDER,
     EnrichmentKeyStatusResponse,
+    Provider,
     SetEnrichmentKeyRequest,
 )
 from curator.persistence.crypto import TokenCrypto
 from curator.persistence.enrichment_keys_repository import EnrichmentKeyStatus
+from curator.testing.generated import (
+    lowercase_token,
+    new_blank,
+    new_email_address,
+    new_identity_sub,
+    new_opaque_token,
+    new_utc_instant,
+)
 from test_routes import (
     FakeAuditRepository,
     FakeRepository,
@@ -31,7 +35,6 @@ from test_routes import (
     _make_settings,
     _path,
 )
-from test_values import lowercase_token, new_email_address, new_identity_sub, new_opaque_token, new_utc_instant
 
 SUB = new_identity_sub()
 EMAIL = new_email_address()
@@ -41,9 +44,6 @@ _FIXED_REJECTED_AT = new_utc_instant()
 
 
 class FakeEnrichmentKeysRepository:
-    """Stands in for EnrichmentKeysRepository: in-memory dict of sub -> (rawg_enc, oc_enc), with call
-    recording."""
-
     def __init__(self) -> None:
         self.rawg: dict[str, bytes] = {}
         self.opencritic: dict[str, bytes] = {}
@@ -92,10 +92,7 @@ class FakeEnrichmentKeysRepository:
         self.delete_opencritic_calls.append(sub)
 
 
-def _mock_http_client(status_code: int = 200) -> httpx.AsyncClient:
-    """A client that answers every request with ``status_code`` -- used to stand in for RAWG/OpenCritic's
-    add-time key-validation call without touching the network. Validation reads only the status."""
-
+def _mock_http_client(status_code: int = HTTPStatus.OK) -> httpx.AsyncClient:
     def _handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(status_code)
 
@@ -142,7 +139,7 @@ def test_get_status_never_404s_with_no_keys():
     client, _, _ = _build()
     response = client.get(_status_path(client), headers=_bearer(TOKEN))
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     status = EnrichmentKeyStatusResponse.model_validate(response.json())
     assert status == EnrichmentKeyStatusResponse(
         rawg_configured=False,
@@ -157,7 +154,7 @@ def test_get_status_never_404s_with_no_keys():
 
 def test_get_status_surfaces_a_rejected_rawg_key_even_though_it_is_still_configured():
     client, repo, _ = _build()
-    client.put(_key_path(client, RAWG_PROVIDER), json=_key_body(new_opaque_token()), headers=_bearer(TOKEN))
+    client.put(_key_path(client, Provider.RAWG), json=_key_body(new_opaque_token()), headers=_bearer(TOKEN))
     repo.rawg_rejected_at[SUB] = _FIXED_REJECTED_AT
 
     status = _status(client)
@@ -169,10 +166,10 @@ def test_get_status_surfaces_a_rejected_rawg_key_even_though_it_is_still_configu
 
 def test_re_saving_a_rawg_key_clears_a_prior_rejection():
     client, repo, _ = _build()
-    client.put(_key_path(client, RAWG_PROVIDER), json=_key_body(new_opaque_token()), headers=_bearer(TOKEN))
+    client.put(_key_path(client, Provider.RAWG), json=_key_body(new_opaque_token()), headers=_bearer(TOKEN))
     repo.rawg_rejected_at[SUB] = _FIXED_REJECTED_AT
 
-    client.put(_key_path(client, RAWG_PROVIDER), json=_key_body(new_opaque_token()), headers=_bearer(TOKEN))
+    client.put(_key_path(client, Provider.RAWG), json=_key_body(new_opaque_token()), headers=_bearer(TOKEN))
 
     assert _status(client).rawg_key_rejected_at is None
 
@@ -180,13 +177,13 @@ def test_re_saving_a_rawg_key_clears_a_prior_rejection():
 def test_put_rawg_key_encrypts_and_stores_then_status_reflects_it():
     api_key = new_opaque_token()
     client, repo, audit = _build()
-    response = client.put(_key_path(client, RAWG_PROVIDER), json=_key_body(api_key), headers=_bearer(TOKEN))
+    response = client.put(_key_path(client, Provider.RAWG), json=_key_body(api_key), headers=_bearer(TOKEN))
 
-    assert response.status_code == 204
+    assert response.status_code == HTTPStatus.NO_CONTENT
     sub, key_enc = repo.upsert_rawg_calls[0]
     assert sub == SUB
     assert key_enc != api_key.encode()
-    assert audit.entries == [(SUB, ACTION_ENRICHMENT_KEY_ADDED, RAWG_PROVIDER)]
+    assert audit.entries == [(SUB, ACTION_ENRICHMENT_KEY_ADDED, Provider.RAWG)]
 
     status = _status(client)
     assert status.rawg_configured is True
@@ -195,7 +192,7 @@ def test_put_rawg_key_encrypts_and_stores_then_status_reflects_it():
 
 def test_put_opencritic_key_is_independent_of_rawg():
     client, _repo, _ = _build()
-    client.put(_key_path(client, OPENCRITIC_PROVIDER), json=_key_body(new_opaque_token()), headers=_bearer(TOKEN))
+    client.put(_key_path(client, Provider.OPENCRITIC), json=_key_body(new_opaque_token()), headers=_bearer(TOKEN))
 
     status = _status(client)
     assert status.rawg_configured is False
@@ -204,9 +201,9 @@ def test_put_opencritic_key_is_independent_of_rawg():
 
 def test_put_empty_key_is_rejected():
     client, repo, _ = _build()
-    response = client.put(_key_path(client, RAWG_PROVIDER), json=_key_body("   "), headers=_bearer(TOKEN))
+    response = client.put(_key_path(client, Provider.RAWG), json=_key_body(new_blank()), headers=_bearer(TOKEN))
 
-    assert response.status_code == 400
+    assert response.status_code == HTTPStatus.BAD_REQUEST
     assert repo.upsert_rawg_calls == []
 
 
@@ -215,13 +212,13 @@ def test_put_unknown_provider_is_422():
     response = client.put(
         _key_path(client, lowercase_token()), json=_key_body(new_opaque_token()), headers=_bearer(TOKEN)
     )
-    assert response.status_code == 422
+    assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
 
 
 def test_response_never_echoes_the_key_value():
     api_key = new_opaque_token()
     client, _, _ = _build()
-    response = client.put(_key_path(client, RAWG_PROVIDER), json=_key_body(api_key), headers=_bearer(TOKEN))
+    response = client.put(_key_path(client, Provider.RAWG), json=_key_body(api_key), headers=_bearer(TOKEN))
 
     assert api_key not in response.text
     status_response = client.get(_status_path(client), headers=_bearer(TOKEN))
@@ -230,16 +227,16 @@ def test_response_never_echoes_the_key_value():
 
 def test_delete_rawg_key_leaves_opencritic_intact():
     client, repo, audit = _build()
-    client.put(_key_path(client, RAWG_PROVIDER), json=_key_body(new_opaque_token()), headers=_bearer(TOKEN))
-    client.put(_key_path(client, OPENCRITIC_PROVIDER), json=_key_body(new_opaque_token()), headers=_bearer(TOKEN))
+    client.put(_key_path(client, Provider.RAWG), json=_key_body(new_opaque_token()), headers=_bearer(TOKEN))
+    client.put(_key_path(client, Provider.OPENCRITIC), json=_key_body(new_opaque_token()), headers=_bearer(TOKEN))
 
     response = client.delete(
-        _path(client, enrichment_keys_routes.delete_enrichment_key, provider=RAWG_PROVIDER), headers=_bearer(TOKEN)
+        _path(client, enrichment_keys_routes.delete_enrichment_key, provider=Provider.RAWG), headers=_bearer(TOKEN)
     )
 
-    assert response.status_code == 204
+    assert response.status_code == HTTPStatus.NO_CONTENT
     assert repo.delete_rawg_calls == [SUB]
-    assert audit.entries[-1] == (SUB, ACTION_ENRICHMENT_KEY_REMOVED, RAWG_PROVIDER)
+    assert audit.entries[-1] == (SUB, ACTION_ENRICHMENT_KEY_REMOVED, Provider.RAWG)
 
     status = _status(client)
     assert status.rawg_configured is False
@@ -247,10 +244,10 @@ def test_delete_rawg_key_leaves_opencritic_intact():
 
 
 def test_put_rawg_key_rejected_by_provider_is_400_and_not_persisted():
-    client, repo, _ = _build(http_client=_mock_http_client(401))
-    response = client.put(_key_path(client, RAWG_PROVIDER), json=_key_body(new_opaque_token()), headers=_bearer(TOKEN))
+    client, repo, _ = _build(http_client=_mock_http_client(HTTPStatus.UNAUTHORIZED))
+    response = client.put(_key_path(client, Provider.RAWG), json=_key_body(new_opaque_token()), headers=_bearer(TOKEN))
 
-    assert response.status_code == 400
+    assert response.status_code == HTTPStatus.BAD_REQUEST
     assert repo.upsert_rawg_calls == []
     assert _status(client).rawg_configured is False
 
@@ -260,39 +257,42 @@ def test_provider_rejection_logs_the_providers_own_explanation_never_the_key(cap
     provider_explanation = lowercase_token()
 
     def _handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(401, text=f"{provider_explanation} {api_key}")
+        return httpx.Response(HTTPStatus.UNAUTHORIZED, text=f"{provider_explanation} {api_key}")
 
     client, _, _ = _build(http_client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)))
 
     with caplog.at_level(logging.WARNING, logger=enrichment_keys_routes.logger.name):
-        response = client.put(_key_path(client, RAWG_PROVIDER), json=_key_body(api_key), headers=_bearer(TOKEN))
+        response = client.put(_key_path(client, Provider.RAWG), json=_key_body(api_key), headers=_bearer(TOKEN))
 
-    assert response.status_code == 400
+    assert response.status_code == HTTPStatus.BAD_REQUEST
     assert f"{provider_explanation} {REDACTED_PLACEHOLDER}" in caplog.text
     assert api_key not in caplog.text
 
 
 def test_put_opencritic_key_rejected_by_provider_is_400_and_not_persisted():
-    client, repo, _ = _build(http_client=_mock_http_client(403))
+    client, repo, _ = _build(http_client=_mock_http_client(HTTPStatus.FORBIDDEN))
     response = client.put(
-        _key_path(client, OPENCRITIC_PROVIDER), json=_key_body(new_opaque_token()), headers=_bearer(TOKEN)
+        _key_path(client, Provider.OPENCRITIC), json=_key_body(new_opaque_token()), headers=_bearer(TOKEN)
     )
 
-    assert response.status_code == 400
+    assert response.status_code == HTTPStatus.BAD_REQUEST
     assert repo.upsert_opencritic_calls == []
 
 
 def test_put_rawg_key_provider_unreachable_is_503_and_not_persisted():
-    client, repo, _ = _build(http_client=_mock_http_client(500))
-    response = client.put(_key_path(client, RAWG_PROVIDER), json=_key_body(new_opaque_token()), headers=_bearer(TOKEN))
+    client, repo, _ = _build(http_client=_mock_http_client(HTTPStatus.INTERNAL_SERVER_ERROR))
+    response = client.put(_key_path(client, Provider.RAWG), json=_key_body(new_opaque_token()), headers=_bearer(TOKEN))
 
-    assert response.status_code == 503
+    assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
     assert repo.upsert_rawg_calls == []
 
 
 def test_requires_bearer_token():
     client, _, _ = _build()
-    delete_path = _path(client, enrichment_keys_routes.delete_enrichment_key, provider=RAWG_PROVIDER)
-    assert client.get(_status_path(client)).status_code == 401
-    assert client.put(_key_path(client, RAWG_PROVIDER), json=_key_body(new_opaque_token())).status_code == 401
-    assert client.delete(delete_path).status_code == 401
+    delete_path = _path(client, enrichment_keys_routes.delete_enrichment_key, provider=Provider.RAWG)
+    assert client.get(_status_path(client)).status_code == HTTPStatus.UNAUTHORIZED
+    assert (
+        client.put(_key_path(client, Provider.RAWG), json=_key_body(new_opaque_token())).status_code
+        == HTTPStatus.UNAUTHORIZED
+    )
+    assert client.delete(delete_path).status_code == HTTPStatus.UNAUTHORIZED

@@ -1,28 +1,33 @@
-"""Tests for the mutation-safety wall (MutationGuard), using a hand-written fake repository.
-
-Ported from ``psnpy``'s ``test_mutations.py``, now exercising the DB-backed ``psn_test_accounts`` shape
-via a fake repository instead of a temp file.
-"""
-
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 import pytest
 
 from curator.psn.account_client import Account
 from curator.psn.errors import MutationNotAllowedError
 from curator.psn.safety import (
+    CAPABILITY_NOT_ENABLED_MESSAGE,
     CHAT_WRITES,
+    DAILY_CAP_REACHED_MESSAGE,
     DEFAULT_TEST_ONLINE_ID,
     FRIEND_WRITES,
     LEGACY_TEST_ONLINE_ID_ENV_NAME,
+    MUTATION_CAP_WINDOW,
     MUTATION_DAILY_CAP,
+    NO_LINK_STORE_MESSAGE,
+    NO_LINKED_ACCOUNT_MESSAGE,
+    NOT_THE_LINKED_ACCOUNT_MESSAGE,
+    NOT_THE_PINNED_ACCOUNT_MESSAGE,
+    NOT_THE_TEST_ACCOUNT_MESSAGE,
+    NOTHING_PINNED_MESSAGE,
     TEST_ONLINE_ID_ENV_NAME,
     MutationGuard,
     expected_test_online_id,
 )
-from test_values import lowercase_token, new_account_id, new_identity_sub, new_online_id
+from curator.testing.generated import lowercase_token, new_account_id, new_identity_sub, new_online_id
+
+NOTHING_SPENT = 0
 
 
 class FakePinnedAccountRepository:
@@ -54,7 +59,7 @@ class FakeLinkReader:
 
 
 class FakeMutationCounter:
-    def __init__(self, spent=0):
+    def __init__(self, spent=NOTHING_SPENT):
         self.spent = spent
         self.calls: list[tuple[str, tuple[str, ...], datetime]] = []
 
@@ -67,7 +72,7 @@ def _account(account_id=None):
     return Account(account_id=account_id or new_account_id(), online_id=new_online_id())
 
 
-def _consenting_guard(linked_account, *, spent=0, **flags):
+def _consenting_guard(linked_account, *, spent=NOTHING_SPENT, **flags):
     counter = FakeMutationCounter(spent=spent)
     guard = MutationGuard(
         new_identity_sub(),
@@ -112,14 +117,16 @@ async def test_register_pins_matching_account(monkeypatch):
 
 
 async def test_register_rejects_non_matching_account(monkeypatch):
-    monkeypatch.setenv(TEST_ONLINE_ID_ENV_NAME, new_online_id())
+    expected_online_id = new_online_id()
+    monkeypatch.setenv(TEST_ONLINE_ID_ENV_NAME, expected_online_id)
     repo = FakePinnedAccountRepository()
     guard = MutationGuard(new_identity_sub(), repo)
     live_account = _account()
 
-    with pytest.raises(MutationNotAllowedError, match="not the expected test account"):
+    with pytest.raises(MutationNotAllowedError) as refused:
         await guard.register(live_account)
 
+    assert str(refused.value) == NOT_THE_TEST_ACCOUNT_MESSAGE.format(live_account.online_id, expected_online_id)
     assert repo.pin_calls == []
 
 
@@ -127,19 +134,24 @@ async def test_require_pinned_raises_when_nothing_pinned():
     guard = MutationGuard(new_identity_sub(), FakePinnedAccountRepository())
     live_account = _account()
 
-    with pytest.raises(MutationNotAllowedError, match="No test account is registered"):
+    with pytest.raises(MutationNotAllowedError) as refused:
         await guard.require_pinned(live_account)
+
+    assert str(refused.value) == NOTHING_PINNED_MESSAGE
 
 
 async def test_require_pinned_raises_when_live_account_differs():
     identity_sub = new_identity_sub()
     repo = FakePinnedAccountRepository()
-    repo.pinned[identity_sub] = new_account_id()
+    pinned_account_id = new_account_id()
+    repo.pinned[identity_sub] = pinned_account_id
     guard = MutationGuard(identity_sub, repo)
     live_account = _account()
 
-    with pytest.raises(MutationNotAllowedError, match="Refusing to perform a mutating action"):
+    with pytest.raises(MutationNotAllowedError) as refused:
         await guard.require_pinned(live_account)
+
+    assert str(refused.value) == NOT_THE_PINNED_ACCOUNT_MESSAGE.format(live_account.online_id, pinned_account_id)
 
 
 async def test_require_pinned_succeeds_when_live_account_matches():
@@ -160,48 +172,60 @@ async def test_pinned_state_is_per_user():
     await MutationGuard(pinning_sub, repo).require_pinned(pinned_account)
     other_guard = MutationGuard(other_sub, repo)
 
-    with pytest.raises(MutationNotAllowedError):
+    with pytest.raises(MutationNotAllowedError) as refused:
         await other_guard.require_pinned(pinned_account)
+
+    assert str(refused.value) == NOTHING_PINNED_MESSAGE
 
 
 async def test_require_allowed_raises_when_no_link_store_is_configured():
     guard = MutationGuard(new_identity_sub(), FakePinnedAccountRepository())
     live_account = _account()
 
-    with pytest.raises(MutationNotAllowedError, match="No PSN link store is configured"):
+    with pytest.raises(MutationNotAllowedError) as refused:
         await guard.require_allowed(live_account, FRIEND_WRITES)
+
+    assert str(refused.value) == NO_LINK_STORE_MESSAGE
 
 
 async def test_require_allowed_raises_when_user_has_no_link():
     guard = MutationGuard(new_identity_sub(), FakePinnedAccountRepository(), links=FakeLinkReader(None))
     live_account = _account()
 
-    with pytest.raises(MutationNotAllowedError, match="No PSN account is linked"):
+    with pytest.raises(MutationNotAllowedError) as refused:
         await guard.require_allowed(live_account, FRIEND_WRITES)
+
+    assert str(refused.value) == NO_LINKED_ACCOUNT_MESSAGE
 
 
 async def test_require_allowed_raises_when_live_account_is_not_the_linked_one():
     guard, _ = _consenting_guard(_account(), allow_friend_writes=True)
     unlinked_account = _account()
 
-    with pytest.raises(MutationNotAllowedError, match=r"not the .*linked"):
+    with pytest.raises(MutationNotAllowedError) as refused:
         await guard.require_allowed(unlinked_account, FRIEND_WRITES)
+
+    assert str(refused.value) == NOT_THE_LINKED_ACCOUNT_MESSAGE.format(unlinked_account.online_id)
 
 
 async def test_require_allowed_raises_when_capability_is_not_consented():
     linked_account = _account()
     guard, _ = _consenting_guard(linked_account, allow_friend_writes=False)
 
-    with pytest.raises(MutationNotAllowedError, match=FRIEND_WRITES):
+    with pytest.raises(MutationNotAllowedError) as refused:
         await guard.require_allowed(linked_account, FRIEND_WRITES)
+
+    assert str(refused.value) == CAPABILITY_NOT_ENABLED_MESSAGE.format(FRIEND_WRITES)
 
 
 async def test_require_allowed_does_not_let_one_capability_authorize_the_other():
     linked_account = _account()
     guard, _ = _consenting_guard(linked_account, allow_friend_writes=True, allow_chat_writes=False)
 
-    with pytest.raises(MutationNotAllowedError, match=CHAT_WRITES):
+    with pytest.raises(MutationNotAllowedError) as refused:
         await guard.require_allowed(linked_account, CHAT_WRITES)
+
+    assert str(refused.value) == CAPABILITY_NOT_ENABLED_MESSAGE.format(CHAT_WRITES)
 
 
 async def test_require_allowed_succeeds_for_linked_and_consented_account():
@@ -213,14 +237,16 @@ async def test_require_allowed_succeeds_for_linked_and_consented_account():
     assert counter.calls
 
 
-async def test_require_allowed_counts_mutations_over_a_rolling_24_hours():
+async def test_require_allowed_counts_mutations_over_the_window_that_ends_now():
     linked_account = _account()
     guard, counter = _consenting_guard(linked_account, allow_chat_writes=True)
 
+    before = datetime.now(UTC)
     await guard.require_allowed(linked_account, CHAT_WRITES)
+    after = datetime.now(UTC)
 
-    _, _, since = counter.calls[0]
-    assert abs((datetime.now(UTC) - timedelta(days=1)) - since) < timedelta(seconds=5)
+    [(_, _, since)] = counter.calls
+    assert before <= since + MUTATION_CAP_WINDOW <= after
 
 
 async def test_require_allowed_raises_when_this_attempt_would_exceed_the_daily_cap():
@@ -228,8 +254,10 @@ async def test_require_allowed_raises_when_this_attempt_would_exceed_the_daily_c
     linked_account = _account()
     guard, _ = _consenting_guard(linked_account, spent=attempts_including_this_one, allow_chat_writes=True)
 
-    with pytest.raises(MutationNotAllowedError, match="Daily PSN change limit reached"):
+    with pytest.raises(MutationNotAllowedError) as refused:
         await guard.require_allowed(linked_account, CHAT_WRITES)
+
+    assert str(refused.value) == DAILY_CAP_REACHED_MESSAGE
 
 
 async def test_require_allowed_permits_the_attempt_that_reaches_the_cap_exactly():

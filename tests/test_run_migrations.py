@@ -1,21 +1,14 @@
-"""Which database ``db/run_migrations.py`` migrates: the argument the deploy job passes, or the environment
-variable the triage gate sets so the password stays off its command line."""
-
 from __future__ import annotations
 
 import importlib.util
-from pathlib import Path
 from types import ModuleType
 
-import pytest
-
-from test_values import lowercase_token, new_blank
-
-RUN_MIGRATIONS_PATH = Path(__file__).resolve().parent.parent / "db" / "run_migrations.py"
+from curator.testing.generated import lowercase_token, new_blank
+from curator.testing.repository_files import RUN_MIGRATIONS_SCRIPT
 
 
 def _load_run_migrations_module() -> ModuleType:
-    spec = importlib.util.spec_from_file_location(lowercase_token(), RUN_MIGRATIONS_PATH)
+    spec = importlib.util.spec_from_file_location(lowercase_token(), RUN_MIGRATIONS_SCRIPT)
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -89,25 +82,55 @@ class _RecordingConnection:
         return self
 
 
-def _run_against_a_recording_database(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, applied: list[str]
-) -> list[tuple[str, object]]:
+class _InMemoryMigration:
+    def __init__(self) -> None:
+        self.name = lowercase_token()
+        self.sql = lowercase_token()
+
+    def read_text(self, encoding: str) -> str:
+        return self.sql.encode(encoding).decode(encoding)
+
+
+class _InMemoryMigrations:
+    def __init__(self, *files: _InMemoryMigration) -> None:
+        self._files = files
+
+    def glob(self, _pattern: str) -> tuple[_InMemoryMigration, ...]:
+        return self._files
+
+
+def _run_against_a_recording_database(migration: _InMemoryMigration, applied: list[str]) -> list[tuple[str, object]]:
     statements: list[tuple[str, object]] = []
-    migration = tmp_path / f"{lowercase_token()}.sql"
-    migration.write_text(lowercase_token(), encoding="utf-8")
-    monkeypatch.setattr(RUN_MIGRATIONS, "MIGRATIONS_DIR", tmp_path)
-    monkeypatch.setattr(RUN_MIGRATIONS.psycopg, "connect", lambda *_, **__: _RecordingConnection(statements, applied))
-    RUN_MIGRATIONS.run_migrations(lowercase_token())
+    RUN_MIGRATIONS.run_migrations(
+        lowercase_token(),
+        migrations=_InMemoryMigrations(migration),
+        connect=lambda *_, **__: _RecordingConnection(statements, applied),
+    )
     return statements
 
 
-def test_a_run_takes_the_migrations_lock_before_it_touches_schema_migrations(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    statements = _run_against_a_recording_database(monkeypatch, tmp_path, [])
+def _opening_statements() -> list[tuple[str, object]]:
+    lock = (RUN_MIGRATIONS.MIGRATIONS_ADVISORY_LOCK_CLASS, RUN_MIGRATIONS.MIGRATIONS_ADVISORY_LOCK_KEY)
+    return [
+        (RUN_MIGRATIONS.MIGRATIONS_LOCK_SQL, lock),
+        (RUN_MIGRATIONS.CREATE_SCHEMA_MIGRATIONS_SQL, None),
+        (RUN_MIGRATIONS.APPLIED_MIGRATIONS_SQL, None),
+    ]
 
-    assert statements[0] == (
-        RUN_MIGRATIONS.MIGRATIONS_LOCK_SQL,
-        (RUN_MIGRATIONS.MIGRATIONS_ADVISORY_LOCK_CLASS, RUN_MIGRATIONS.MIGRATIONS_ADVISORY_LOCK_KEY),
-    )
-    assert statements[1][0].startswith("CREATE TABLE IF NOT EXISTS schema_migrations")
+
+def test_a_run_takes_the_lock_first_then_applies_and_records_a_new_migration() -> None:
+    migration = _InMemoryMigration()
+
+    statements = _run_against_a_recording_database(migration, [])
+
+    assert statements == [
+        *_opening_statements(),
+        (migration.sql, None),
+        (RUN_MIGRATIONS.RECORD_MIGRATION_SQL, (migration.name,)),
+    ]
+
+
+def test_a_run_skips_a_migration_already_applied() -> None:
+    migration = _InMemoryMigration()
+
+    assert _run_against_a_recording_database(migration, [migration.name]) == _opening_statements()

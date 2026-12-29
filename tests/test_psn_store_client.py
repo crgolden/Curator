@@ -1,5 +1,3 @@
-"""Tests for the anonymous PlayStation Store catalog client, using an httpx MockTransport."""
-
 from __future__ import annotations
 
 import json
@@ -46,6 +44,7 @@ from curator.psn.store_client import (
     APOLLO_REQUIRE_PREFLIGHT_HEADER,
     APOLLO_REQUIRE_PREFLIGHT_VALUE,
     CATEGORY_GRID_RETRIEVE_OPERATION,
+    CENSUS_PAGE_SIZE,
     CLASSIFICATION_FACET,
     CODE_KEY,
     EXTENSIONS_KEY,
@@ -55,9 +54,12 @@ from curator.psn.store_client import (
     FACET_VALUE_KEY_KEY,
     FACET_VALUES_KEY,
     FILTER_BY_VARIABLE,
+    FILTER_IGNORED_MESSAGE,
+    FILTER_SEPARATOR,
     FULL_GAME_CLASSIFICATION,
     FULL_GAME_FACET_KEY,
     FULL_GAME_FILTER,
+    HASH_NOT_WHITELISTED_MESSAGE,
     IS_ASCENDING_KEY,
     IS_LAST_KEY,
     NOT_WHITELISTED_MARKER,
@@ -79,9 +81,11 @@ from curator.psn.store_client import (
     StoreQueryRotatedError,
     parse_price_cents,
 )
-from curator.psn.title_platform import PS4, PS5
-from test_values import (
+from curator.psn.title_platform import ConsolePlatform
+from curator.query_params import NO_OFFSET
+from curator.testing.generated import (
     lowercase_token,
+    new_blank,
     new_category_id,
     new_cover_image_url,
     new_endpoint_url,
@@ -107,10 +111,15 @@ def _census(facets):
     return [{FACET_NAME_KEY: name, FACET_VALUES_KEY: _facet_values(values)} for name, values in facets.items()]
 
 
-def _grid(products, total, *, offset=0, is_last=False, facets=None):
+def _grid(products, total=None, *, offset=NO_OFFSET, is_last=False, facets=None):
     grid = {
         PRODUCTS_KEY: products,
-        PAGE_INFO_KEY: {TOTAL_COUNT_KEY: total, OFFSET_KEY: offset, SIZE_KEY: len(products), IS_LAST_KEY: is_last},
+        PAGE_INFO_KEY: {
+            TOTAL_COUNT_KEY: len(products) if total is None else total,
+            OFFSET_KEY: offset,
+            SIZE_KEY: len(products),
+            IS_LAST_KEY: is_last,
+        },
     }
     if facets is not None:
         grid[FACET_OPTIONS_KEY] = _census(facets)
@@ -118,7 +127,6 @@ def _grid(products, total, *, offset=0, is_last=False, facets=None):
 
 
 def _classification_facets(full_games):
-    """A classification census publishing ``full_games`` full games beside one other classification."""
     return {CLASSIFICATION_FACET: {FULL_GAME_FACET_KEY: full_games, new_facet_key(): new_positive_count()}}
 
 
@@ -134,8 +142,7 @@ def _video_type():
     return lowercase_token().upper()
 
 
-def _product(*, product_id=None, name=None, platforms=(PS4,), np_title_id=None, media=None, cls=None):
-    """A product in the shape the live gateway actually returns."""
+def _product(*, product_id=None, name=None, platforms=(ConsolePlatform.PS4,), np_title_id=None, media=None, cls=None):
     return {
         TYPENAME_KEY: lowercase_token(),
         ID_KEY: product_id or new_store_product_id(),
@@ -166,8 +173,6 @@ def _answering(body, status_code=HTTPStatus.OK):
 
 
 class Recorder:
-    """Answers every request with ``body`` and keeps the last request it saw."""
-
     def __init__(self, body):
         self._body = body
         self.request: httpx.Request | None = None
@@ -206,35 +211,30 @@ class DeadHashThenLive:
 
 async def test_reads_a_page_and_the_category_total():
     total = new_positive_count()
-    first = _product(platforms=(PS4,), np_title_id=new_ps4_title_id())
-    second = _product(platforms=(PS5,), np_title_id=new_ps5_title_id())
+    first = _product(platforms=(ConsolePlatform.PS4,), np_title_id=new_ps4_title_id())
+    second = _product(platforms=(ConsolePlatform.PS5,), np_title_id=new_ps5_title_id())
 
     page = await _client(_answering(_grid([first, second], total))).category_page(new_category_id())
 
     assert page.total_count == total
     assert [p.product_id for p in page.products] == [first[ID_KEY], second[ID_KEY]]
-    assert page.products[0].platforms == (PS4,)
+    assert page.products[0].platforms == (ConsolePlatform.PS4,)
 
 
 async def test_carries_the_np_title_id_that_joins_onto_existing_curator_rows():
     np_title_id = new_ps4_title_id()
 
-    page = await _client(_answering(_grid([_product(np_title_id=np_title_id)], 1))).category_page(new_category_id())
+    page = await _client(_answering(_grid([_product(np_title_id=np_title_id)]))).category_page(new_category_id())
 
-    assert page.products[0].np_title_id == np_title_id, (
-        "npTitleId is what makes a backfilled product joinable to library_entries/psn_catalog_cache"
-    )
+    assert page.products[0].np_title_id == np_title_id
 
 
 async def test_the_whole_product_node_survives_the_projection():
-    """price, sortingOptions, skus and the sibling concepts collection arrive inside a response the walk
-    already pays for. Projecting six fields and dropping the rest means a second full walk to get any of
-    them back, so the node is carried through and persisted by 0047."""
     unprojected_key, unprojected_value = lowercase_token(), [{ID_KEY: new_opaque_token()}]
     node = _product()
     node[unprojected_key] = unprojected_value
 
-    page = await _client(_answering(_grid([node], 1))).category_page(new_category_id())
+    page = await _client(_answering(_grid([node]))).category_page(new_category_id())
 
     assert page.products[0].raw[unprojected_key] == unprojected_value
 
@@ -247,9 +247,9 @@ async def test_resolves_cover_art_by_role_preference_not_array_order():
         _media_entry(GAMEHUB_COVER_ART_ROLE, cover_url),
     ]
 
-    page = await _client(_answering(_grid([_product(media=media)], 1))).category_page(new_category_id())
+    page = await _client(_answering(_grid([_product(media=media)]))).category_page(new_category_id())
 
-    assert page.products[0].cover_image_url == cover_url, "an unranked role listed first must not win"
+    assert page.products[0].cover_image_url == cover_url
 
 
 async def test_falls_back_through_the_role_preference_and_ignores_video():
@@ -259,55 +259,48 @@ async def test_falls_back_through_the_role_preference_and_ignores_video():
         _media_entry(PORTRAIT_BANNER_ROLE, portrait_url),
     ]
 
-    page = await _client(_answering(_grid([_product(media=media)], 1))).category_page(new_category_id())
+    page = await _client(_answering(_grid([_product(media=media)]))).category_page(new_category_id())
 
     assert page.products[0].cover_image_url == portrait_url
 
 
 async def test_an_image_entry_with_no_url_is_skipped_rather_than_stringified_to_the_word_none():
-    """An entry PSN sent without a ``url`` must not become the literal four-character cover URL ``"None"``
-    -- that would be stored, served and rendered as a broken image with nothing failing."""
     media = [
         {ROLE_KEY: GAMEHUB_COVER_ART_ROLE, TYPE_KEY: IMAGE_MEDIA_TYPE},
         _media_entry(PORTRAIT_BANNER_ROLE, None),
     ]
 
-    page = await _client(_answering(_grid([_product(media=media)], 1))).category_page(new_category_id())
+    page = await _client(_answering(_grid([_product(media=media)]))).category_page(new_category_id())
 
     assert page.products[0].cover_image_url is None
 
 
 async def test_an_image_entry_with_no_role_is_skipped_rather_than_stringified_to_the_word_none():
-    """Same defect on the other key: a role-less entry keyed as ``"None"`` never matches the preference
-    list, so it is silently dead weight rather than a cover."""
     portrait_url = new_cover_image_url()
     media = [
         {TYPE_KEY: IMAGE_MEDIA_TYPE, URL_KEY: new_cover_image_url()},
         _media_entry(PORTRAIT_BANNER_ROLE, portrait_url),
     ]
 
-    page = await _client(_answering(_grid([_product(media=media)], 1))).category_page(new_category_id())
+    page = await _client(_answering(_grid([_product(media=media)]))).category_page(new_category_id())
 
     assert page.products[0].cover_image_url == portrait_url
 
 
 async def test_a_role_published_twice_resolves_to_the_last_entry_the_gateway_listed():
-    """PSN can repeat a role. Last-wins is the policy both consolidated originals had; it is pinned here
-    so a future rewrite to a first-match loop is a visible change rather than a silent one."""
     last_url = new_cover_image_url()
     media = [
         _media_entry(GAMEHUB_COVER_ART_ROLE, new_cover_image_url()),
         _media_entry(GAMEHUB_COVER_ART_ROLE, last_url),
     ]
 
-    page = await _client(_answering(_grid([_product(media=media)], 1))).category_page(new_category_id())
+    page = await _client(_answering(_grid([_product(media=media)]))).category_page(new_category_id())
 
     assert page.products[0].cover_image_url == last_url
 
 
 async def test_a_product_the_gateway_left_unnamed_reports_no_name_rather_than_a_blank_one():
-    """A blank title would be inserted as a game called "" -- ``None`` is what lets the repository skip it."""
-    page = await _client(_answering(_grid([_product(name="   ")], 1))).category_page(new_category_id())
+    page = await _client(_answering(_grid([_product(name=new_blank())]))).category_page(new_category_id())
 
     assert page.products[0].name is None
 
@@ -315,7 +308,7 @@ async def test_a_product_the_gateway_left_unnamed_reports_no_name_rather_than_a_
 async def test_a_product_with_no_usable_image_reports_none_rather_than_a_video_url():
     media = [_media_entry(GAMEHUB_COVER_ART_ROLE, new_cover_image_url(), _video_type())]
 
-    page = await _client(_answering(_grid([_product(media=media)], 1))).category_page(new_category_id())
+    page = await _client(_answering(_grid([_product(media=media)]))).category_page(new_category_id())
 
     assert page.products[0].cover_image_url is None
 
@@ -323,7 +316,7 @@ async def test_a_product_with_no_usable_image_reports_none_rather_than_a_video_u
 async def test_distinguishes_full_games_from_add_ons():
     products = [_product(cls=FULL_GAME_CLASSIFICATION), _product(cls=lowercase_token())]
 
-    page = await _client(_answering(_grid(products, len(products)))).category_page(new_category_id())
+    page = await _client(_answering(_grid(products))).category_page(new_category_id())
 
     assert [product.is_full_game for product in page.products] == [True, False]
 
@@ -339,7 +332,7 @@ async def test_reports_is_last_so_a_walk_terminates_on_the_gateway_not_on_a_drif
 
 
 async def test_calls_the_configured_storefront_endpoint():
-    recorder = Recorder(_grid([], 0))
+    recorder = Recorder(_grid([]))
 
     await _client(recorder).category_page(new_category_id())
 
@@ -348,19 +341,17 @@ async def test_calls_the_configured_storefront_endpoint():
 
 
 async def test_sends_no_credential_of_any_kind():
-    recorder = Recorder(_grid([], 0))
+    recorder = Recorder(_grid([]))
 
     await _client(recorder).category_page(new_category_id())
 
     assert recorder.request is not None
-    assert AUTHORIZATION_HEADER not in recorder.request.headers, "the storefront gateway is anonymous by design"
+    assert AUTHORIZATION_HEADER not in recorder.request.headers
     assert COOKIE_HEADER not in recorder.request.headers
 
 
 async def test_sends_the_apollo_preflight_header_the_gateway_demands():
-    """Without the preflight header the gateway rejects the call as a possible CSRF, which is not an auth
-    failure. The pin locks the value; the second assert proves the request carries it."""
-    recorder = Recorder(_grid([], 0))
+    recorder = Recorder(_grid([]))
 
     await _client(recorder).category_page(new_category_id())
 
@@ -372,7 +363,7 @@ async def test_sends_the_apollo_preflight_header_the_gateway_demands():
 
 async def test_paging_arguments_reach_the_gateway():
     category_id, offset, size = new_category_id(), new_positive_count(), new_positive_count()
-    recorder = Recorder(_grid([], 0))
+    recorder = Recorder(_grid([]))
 
     await _client(recorder).category_page(category_id, offset=offset, size=size)
 
@@ -381,27 +372,30 @@ async def test_paging_arguments_reach_the_gateway():
 
 
 async def test_a_rotated_persisted_query_hash_is_its_own_error():
-    client = _client(_answering(_rotated_body(), HTTPStatus.BAD_REQUEST))
+    rotated = _rotated_body()
+    client = _client(_answering(rotated, HTTPStatus.BAD_REQUEST))
     category_id = new_category_id()
 
     with pytest.raises(StoreQueryRotatedError) as excinfo:
         await client.category_page(category_id)
 
-    assert "refresh it" in str(excinfo.value), "the message must point at the fix, not just report failure"
+    assert str(excinfo.value) == HASH_NOT_WHITELISTED_MESSAGE.format(
+        operation_name=CATEGORY_GRID_RETRIEVE_OPERATION, detail=rotated[MESSAGE_KEY]
+    )
 
 
 async def test_a_rotated_hash_falls_through_to_the_next_candidate():
-    dead_hash, live_hash = new_sha256_hash(), new_sha256_hash()
+    dead_hash, live_hash, live_product = new_sha256_hash(), new_sha256_hash(), _product()
     handler = DeadHashThenLive(
         dead_hash,
         httpx.Response(HTTPStatus.BAD_REQUEST, json=_rotated_body()),
-        httpx.Response(HTTPStatus.OK, json=_grid([_product()], 1, is_last=True)),
+        httpx.Response(HTTPStatus.OK, json=_grid([live_product], is_last=True)),
     )
 
     page = await _client(handler, query_hashes=(dead_hash, live_hash)).category_page(new_category_id())
 
-    assert handler.tried == [dead_hash, live_hash], "candidates are tried in order, stopping at the first that works"
-    assert len(page.products) == 1
+    assert handler.tried == [dead_hash, live_hash]
+    assert [product.product_id for product in page.products] == [live_product[ID_KEY]]
 
 
 @pytest.mark.parametrize(
@@ -412,17 +406,17 @@ async def test_a_rotated_hash_falls_through_to_the_next_candidate():
     ],
 )
 async def test_a_persisted_query_not_found_answer_falls_through_to_the_next_candidate(unknown_hash_error):
-    dead_hash, live_hash = new_sha256_hash(), new_sha256_hash()
+    dead_hash, live_hash, live_product = new_sha256_hash(), new_sha256_hash(), _product()
     handler = DeadHashThenLive(
         dead_hash,
         httpx.Response(HTTPStatus.OK, json={ERRORS_KEY: [unknown_hash_error]}),
-        httpx.Response(HTTPStatus.OK, json=_grid([_product()], 1, is_last=True)),
+        httpx.Response(HTTPStatus.OK, json=_grid([live_product], is_last=True)),
     )
 
     page = await _client(handler, query_hashes=(dead_hash, live_hash)).category_page(new_category_id())
 
     assert handler.tried == [dead_hash, live_hash]
-    assert len(page.products) == 1
+    assert [product.product_id for product in page.products] == [live_product[ID_KEY]]
 
 
 async def test_the_rotated_error_only_surfaces_once_every_candidate_is_exhausted():
@@ -444,18 +438,22 @@ async def test_facet_census_returns_every_published_key_with_its_count():
 
 
 async def test_facet_census_is_none_when_the_category_publishes_no_such_facet():
-    body = _grid([_product()], new_positive_count(), facets={new_facet_key(): {PS5: new_positive_count()}})
+    body = _grid(
+        [_product()], new_positive_count(), facets={new_facet_key(): {ConsolePlatform.PS5: new_positive_count()}}
+    )
 
     assert await _client(_answering(body)).facet_census(new_category_id(), new_facet_key()) is None
 
 
 async def test_facet_census_costs_one_product_page_because_the_census_spans_the_category():
     facet_name = new_facet_key()
-    recorder = Recorder(_grid([_product()], new_positive_count(), facets={facet_name: {new_facet_key(): 1}}))
+    recorder = Recorder(
+        _grid([_product()], new_positive_count(), facets={facet_name: {new_facet_key(): new_positive_count()}})
+    )
 
     await _client(recorder).facet_census(new_category_id(), facet_name)
 
-    assert recorder.variables[PAGE_ARGS_VARIABLE] == {SIZE_KEY: 1, OFFSET_KEY: 0}
+    assert recorder.variables[PAGE_ARGS_VARIABLE] == {SIZE_KEY: CENSUS_PAGE_SIZE, OFFSET_KEY: NO_OFFSET}
     assert recorder.variables[FILTER_BY_VARIABLE] == []
 
 
@@ -466,7 +464,7 @@ async def test_facet_census_shares_the_hash_rotation_rather_than_reimplementing_
     handler = DeadHashThenLive(
         dead_hash,
         httpx.Response(HTTPStatus.BAD_REQUEST, json=_rotated_body()),
-        httpx.Response(HTTPStatus.OK, json=_grid([_product()], 1, facets={facet_name: census})),
+        httpx.Response(HTTPStatus.OK, json=_grid([_product()], facets={facet_name: census})),
     )
 
     result = await _client(handler, query_hashes=(dead_hash, live_hash)).facet_census(new_category_id(), facet_name)
@@ -476,8 +474,7 @@ async def test_facet_census_shares_the_hash_rotation_rather_than_reimplementing_
 
 
 async def test_walks_in_ascending_release_date_so_a_new_release_cannot_shift_the_walk():
-    """The pin locks the sort field; the second assert proves the request carries it."""
-    recorder = Recorder(_grid([], 0))
+    recorder = Recorder(_grid([]))
 
     await _client(recorder).category_page(new_category_id())
 
@@ -516,25 +513,30 @@ async def test_a_silently_ignored_filter_is_rejected_rather_than_trusted():
     with pytest.raises(StoreFilterIgnoredError) as excinfo:
         await client.category_page(category_id, filter_by=(FULL_GAME_FILTER,))
 
-    message = str(excinfo.value)
-    assert str(full_games) in message, "the message must name what the category says the facet holds"
-    assert str(unfiltered_total) in message, "the message must name what the filtered query actually returned"
+    assert str(excinfo.value) == FILTER_IGNORED_MESSAGE.format(
+        filter_expression=FULL_GAME_FILTER,
+        category_id=category_id,
+        expected=full_games,
+        total_count=unfiltered_total,
+    )
 
 
 async def test_a_filter_matching_nothing_is_rejected_rather_than_ending_the_walk():
     unpublished_key = new_facet_key()
-    body = _grid([], 0, is_last=True, facets=_classification_facets(new_positive_count()))
+    body = _grid([], is_last=True, facets=_classification_facets(new_positive_count()))
     client = _client(_answering(body))
     category_id = new_category_id()
 
     with pytest.raises(StoreFilterIgnoredError) as excinfo:
-        await client.category_page(category_id, filter_by=(f"{CLASSIFICATION_FACET}:{unpublished_key}",))
+        await client.category_page(
+            category_id, filter_by=(f"{CLASSIFICATION_FACET}{FILTER_SEPARATOR}{unpublished_key}",)
+        )
 
     assert unpublished_key in str(excinfo.value)
 
 
 async def test_a_zero_result_on_a_published_key_is_rejected_too():
-    body = _grid([], 0, is_last=True, facets=_classification_facets(new_positive_count()))
+    body = _grid([], is_last=True, facets=_classification_facets(new_positive_count()))
     client = _client(_answering(body))
     category_id = new_category_id()
 
@@ -554,7 +556,7 @@ async def test_an_unfiltered_page_is_never_checked_against_facets():
 
 async def test_a_category_publishing_no_census_for_the_facet_is_allowed_through():
     total = new_positive_count()
-    body = _grid([_product()], total, facets={new_facet_key(): {PS5: total}})
+    body = _grid([_product()], total, facets={new_facet_key(): {ConsolePlatform.PS5: total}})
 
     page = await _client(_answering(body)).category_page(new_category_id(), filter_by=(FULL_GAME_FILTER,))
 
@@ -605,7 +607,7 @@ async def test_a_csrf_rejection_is_not_mistaken_for_a_rotated_hash():
 async def test_products_without_an_id_are_skipped_rather_than_crashing_the_walk():
     identified = _product()
     products = [{NAME_KEY: new_game_title()}, identified]
-    body = _grid(products, len(products))
+    body = _grid(products)
 
     page = await _client(_answering(body)).category_page(new_category_id())
 
@@ -615,11 +617,11 @@ async def test_products_without_an_id_are_skipped_rather_than_crashing_the_walk(
 async def test_an_empty_page_is_not_an_error():
     offset = new_positive_count()
 
-    page = await _client(_answering(_grid([], 0, offset=offset, is_last=True))).category_page(
+    page = await _client(_answering(_grid([], offset=offset, is_last=True))).category_page(
         new_category_id(), offset=offset
     )
 
-    assert (page.products, page.total_count, page.offset, page.is_last) == ((), 0, offset, True)
+    assert (page.products, page.total_count, page.offset, page.is_last) == ((), len(page.products), offset, True)
 
 
 async def test_offset_falls_back_to_the_request_when_the_gateway_omits_it():
@@ -633,7 +635,7 @@ async def test_offset_falls_back_to_the_request_when_the_gateway_omits_it():
 
 async def test_the_gateways_reporting_name_rides_on_the_page():
     reporting_name = new_reporting_name(lowercase_token().upper())
-    body = _grid([_product()], 1)
+    body = _grid([_product()])
     body[DATA_KEY][CATEGORY_GRID_RETRIEVE_OPERATION][REPORTING_NAME_KEY] = reporting_name
 
     page = await _client(_answering(body)).category_page(new_category_id())
@@ -642,7 +644,7 @@ async def test_the_gateways_reporting_name_rides_on_the_page():
 
 
 async def test_a_page_without_a_reporting_name_carries_none_rather_than_a_blank():
-    page = await _client(_answering(_grid([_product()], 1))).category_page(new_category_id())
+    page = await _client(_answering(_grid([_product()]))).category_page(new_category_id())
 
     assert page.reporting_name is None
 
@@ -662,7 +664,7 @@ async def test_the_price_node_is_parsed_into_cents():
         IS_TIED_TO_SUBSCRIPTION_KEY: True,
     }
 
-    page = await _client(_answering(_grid([node], 1))).category_page(new_category_id())
+    page = await _client(_answering(_grid([node]))).category_page(new_category_id())
 
     price = page.products[0].price
     assert price is not None
@@ -694,6 +696,6 @@ def test_display_prices_that_are_not_amounts_parse_to_none(make_display_price):
 
 
 async def test_a_product_without_a_price_node_has_no_price():
-    page = await _client(_answering(_grid([_product()], 1))).category_page(new_category_id())
+    page = await _client(_answering(_grid([_product()]))).category_page(new_category_id())
 
     assert page.products[0].price is None

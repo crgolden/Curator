@@ -1,11 +1,3 @@
-"""Tests for ``curator.deps.require_preference``. Every other function in ``curator.deps`` (``require_bearer``,
-``require_verified_caller``, ``require_admin``) is already exercised indirectly through the real routes in
-``test_routes.py``/``test_authz.py`` -- ``require_preference`` has no route wired to it yet (a separate
-work package builds those), so it is called directly here, against a hand-written fake repository and a
-bare ``SimpleNamespace`` standing in for the one thing this dependency actually touches on ``Request``:
-``request.app.state.repository``.
-"""
-
 from __future__ import annotations
 
 from http import HTTPStatus
@@ -24,14 +16,12 @@ from curator.deps import (
     require_preference,
 )
 from curator.persistence.repository import LinkRecord
-from test_values import new_account_id, new_identity_sub, new_opaque_token, new_utc_instant
+from curator.testing.generated import new_account_id, new_identity_sub, new_opaque_token, new_utc_instant
 
 SUB = new_identity_sub()
 
 
 class FakeRepository:
-    """Stands in for Repository: in-memory dict of sub -> LinkRecord."""
-
     def __init__(self) -> None:
         self.links: dict[str, LinkRecord] = {}
 

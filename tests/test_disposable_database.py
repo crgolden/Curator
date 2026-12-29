@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from disposable_database import TEST_DATABASE_SUFFIX, TRIAGE_DATABASE_SUFFIX, is_disposable_database
-from test_values import lowercase_token
+from curator.testing.disposable_database import TEST_DATABASE_SUFFIX, TRIAGE_DATABASE_SUFFIX, is_disposable_database
+from curator.testing.generated import lowercase_token
 
 
 def test_a_database_ending_in_the_triage_suffix_is_disposable() -> None:

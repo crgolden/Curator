@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated
+from http import HTTPStatus
+from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel
@@ -17,19 +18,19 @@ from curator.persistence.repository import LinkRecord, Repository
 from curator.reverify import reverify_link
 from curator.token_validation import TokenClaims
 
-router = APIRouter(tags=["account"])
+ACCOUNT_TAG: Final = "account"
+ME_PATH: Final = "/me"
+ME_ACTIONS_PATH: Final = ME_PATH + "/actions"
+
+router = APIRouter(tags=[ACCOUNT_TAG])
 
 
 class PsnSummary(BaseModel):
-    """A linked PSN account's token expirations, as returned by ``/me`` and ``/psn/link``."""
-
     access_token_expires_at: str | None
     refresh_token_expires_at: str | None
 
 
 class MeResponse(BaseModel):
-    """The ``GET /me`` response body."""
-
     sub: str
     email: str | None
     linked: bool
@@ -38,8 +39,6 @@ class MeResponse(BaseModel):
 
 
 class AccountActionResponse(BaseModel):
-    """One ``account_action_log`` row, as returned by ``GET /me/actions``."""
-
     action: str
     detail: str | None
     occurred_at: str
@@ -47,12 +46,10 @@ class AccountActionResponse(BaseModel):
 
 
 class AccountActionsResponse(BaseModel):
-    """The ``GET /me/actions`` response body."""
-
     actions: list[AccountActionResponse]
 
 
-@router.get("/me", responses={**BEARER_ERROR_RESPONSES})
+@router.get(ME_PATH, responses=BEARER_ERROR_RESPONSES)
 async def me(request: Request, claims: Annotated[TokenClaims, Depends(require_verified_caller)]) -> MeResponse:
     """Return the caller's identity plus their PSN link status.
 
@@ -84,7 +81,7 @@ async def me(request: Request, claims: Annotated[TokenClaims, Depends(require_ve
     )
 
 
-@router.delete("/me", status_code=204, responses={**BEARER_ERROR_RESPONSES})
+@router.delete(ME_PATH, status_code=HTTPStatus.NO_CONTENT, responses=BEARER_ERROR_RESPONSES)
 async def delete_me(request: Request, claims: Annotated[TokenClaims, Depends(require_verified_caller)]) -> Response:
     """Delete the caller's account and every trace of data Curator has stored about them.
 
@@ -112,10 +109,10 @@ async def delete_me(request: Request, claims: Annotated[TokenClaims, Depends(req
         await repository.delete_user(claims.sub)
         if redis_adapter is not None:
             await redis_adapter.delete(access_token_cache_key(claims.sub))
-    return Response(status_code=204)
+    return Response(status_code=HTTPStatus.NO_CONTENT)
 
 
-@router.get("/me/actions", responses={**BEARER_ERROR_RESPONSES})
+@router.get(ME_ACTIONS_PATH, responses=BEARER_ERROR_RESPONSES)
 async def get_my_actions(
     request: Request, claims: Annotated[TokenClaims, Depends(require_verified_caller)]
 ) -> AccountActionsResponse:
@@ -143,7 +140,6 @@ async def get_my_actions(
 
 
 def _psn_summary(link: LinkRecord) -> PsnSummary:
-    """Render a :class:`LinkRecord`'s expirations as the ``/me``/``/psn/link`` response shape."""
     return PsnSummary(
         access_token_expires_at=_iso(link.access_token_expires_at),
         refresh_token_expires_at=_iso(link.refresh_token_expires_at),
@@ -151,5 +147,4 @@ def _psn_summary(link: LinkRecord) -> PsnSummary:
 
 
 def _iso(value: datetime | None) -> str | None:
-    """Render a datetime as ISO-8601, or ``None``."""
     return value.isoformat() if value is not None else None

@@ -1,6 +1,3 @@
-"""Tests for fill_capacity_multi_bin(), generalized from ps_assign_ps5.py/ps_assign_ps4.py's greedy fill
--- and, since WP3, genuinely multi-bin (console-internal + attached storage devices as separate pools)."""
-
 from __future__ import annotations
 
 import pytest
@@ -8,7 +5,7 @@ import pytest
 from curator.collections.capacity_fill_strategy import StorageBin, fill_capacity_multi_bin
 from curator.collections.game_candidate import GameCandidate
 from curator.collections.sort_order import COMPOSITE_DESC
-from test_values import (
+from curator.testing.generated import (
     lowercase_token,
     new_game_id,
     new_genre_name,
@@ -17,14 +14,17 @@ from test_values import (
     new_small_count,
 )
 
+_NO_RANK = 0
+_LOWEST_RANK = 1
 
-def _candidate(game_id, size_gb, rank_score=0, composite_score=None, genre=""):
+
+def _candidate(game_id, size_gb, rank_score=_NO_RANK, composite_score=None, genre=None):
     return GameCandidate(
         game_id=game_id,
         title=game_id,
         genre=genre,
         aaa_tier=lowercase_token(),
-        franchise="",
+        franchise=None,
         composite_score=composite_score,
         rank_score=rank_score,
         size_gb=size_gb,
@@ -59,7 +59,7 @@ def test_highest_rank_score_first():
     bin_id = lowercase_token()
     size = new_positive_count()
     low, high = new_game_id(), new_game_id()
-    candidates = [_candidate(low, size, rank_score=0), _candidate(high, size, rank_score=new_small_count())]
+    candidates = [_candidate(low, size, rank_score=_NO_RANK), _candidate(high, size, rank_score=new_small_count())]
 
     result = fill_capacity_multi_bin(candidates, _one_bin(bin_id, size + size))
 
@@ -72,8 +72,8 @@ def test_ties_broken_by_composite_score():
     lower_score = new_review_score()
     first, second = new_game_id(), new_game_id()
     candidates = [
-        _candidate(first, size, rank_score=1, composite_score=lower_score),
-        _candidate(second, size, rank_score=1, composite_score=lower_score + 1),
+        _candidate(first, size, rank_score=_LOWEST_RANK, composite_score=lower_score),
+        _candidate(second, size, rank_score=_LOWEST_RANK, composite_score=lower_score + 1),
     ]
 
     result = fill_capacity_multi_bin(candidates, _one_bin(bin_id, size + size))
@@ -86,8 +86,8 @@ def test_none_composite_score_treated_as_zero_for_tiebreak():
     size = new_positive_count()
     first, second = new_game_id(), new_game_id()
     candidates = [
-        _candidate(first, size, rank_score=1, composite_score=None),
-        _candidate(second, size, rank_score=1, composite_score=new_review_score()),
+        _candidate(first, size, rank_score=_LOWEST_RANK, composite_score=None),
+        _candidate(second, size, rank_score=_LOWEST_RANK, composite_score=new_review_score()),
     ]
 
     result = fill_capacity_multi_bin(candidates, _one_bin(bin_id, size + size))
@@ -118,6 +118,17 @@ def test_routing_genres_case_insensitive():
     result = fill_capacity_multi_bin(candidates, _one_bin(bin_id, size), routing_genres=(routed_genre.upper(),))
 
     assert [c.game_id for c in result.installed_by_bin[bin_id]] == [routed]
+
+
+def test_a_candidate_with_no_genre_matches_no_routing_genre():
+    bin_id = lowercase_token()
+    size = new_positive_count()
+    candidates = [_candidate(new_game_id(), size, genre=None)]
+
+    result = fill_capacity_multi_bin(candidates, _one_bin(bin_id, size), routing_genres=(new_genre_name(),))
+
+    assert result.installed_by_bin[bin_id] == ()
+    assert result.overflow == ()
 
 
 def test_no_routing_genres_includes_everything():
@@ -168,7 +179,7 @@ def test_second_bin_absorbs_overflow_from_the_first():
     first, second = new_game_id(), new_game_id()
     candidates = [
         _candidate(first, size, rank_score=new_small_count() + 1),
-        _candidate(second, size, rank_score=1),
+        _candidate(second, size, rank_score=_LOWEST_RANK),
     ]
     bins = [StorageBin(console_bin_id, size), StorageBin(device_bin_id, size)]
 
@@ -186,7 +197,7 @@ def test_sort_order_none_keeps_the_default_rank_score_first_order():
     higher_ranked, higher_scored = new_game_id(), new_game_id()
     candidates = [
         _candidate(higher_ranked, size, rank_score=new_small_count() + 1, composite_score=lower_score),
-        _candidate(higher_scored, size, rank_score=1, composite_score=lower_score + 1),
+        _candidate(higher_scored, size, rank_score=_LOWEST_RANK, composite_score=lower_score + 1),
     ]
 
     result = fill_capacity_multi_bin(candidates, _one_bin(bin_id, size + size), sort_order=None)
@@ -201,7 +212,7 @@ def test_sort_order_composite_desc_ignores_rank_score():
     higher_ranked, higher_scored = new_game_id(), new_game_id()
     candidates = [
         _candidate(higher_ranked, size, rank_score=new_small_count() + 1, composite_score=lower_score),
-        _candidate(higher_scored, size, rank_score=1, composite_score=lower_score + 1),
+        _candidate(higher_scored, size, rank_score=_LOWEST_RANK, composite_score=lower_score + 1),
     ]
 
     result = fill_capacity_multi_bin(candidates, _one_bin(bin_id, size + size), sort_order=COMPOSITE_DESC)

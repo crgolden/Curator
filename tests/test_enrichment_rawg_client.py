@@ -1,8 +1,6 @@
-"""Tests for RawgClient, using httpx.MockTransport (no network, no credentials)."""
-
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from email.utils import format_datetime
 from http import HTTPStatus
 
@@ -16,25 +14,31 @@ from curator.enrichment.rawg_client import (
     PAGE_SIZE_PARAM,
     RAWG_BASE_URL,
     REDACTED_PLACEHOLDER,
+    TRUNCATION_MARK,
     VALIDATION_PAGE_SIZE,
     RawgApiError,
     RawgClient,
 )
 from curator.http_headers import RETRY_AFTER_HEADER
-from test_values import lowercase_token, new_opaque_token, new_positive_count, new_short_interval
+from curator.testing.generated import (
+    CLOCK_TOLERANCE,
+    lowercase_token,
+    new_opaque_token,
+    new_positive_count,
+    new_short_interval,
+)
 
 API_KEY = new_opaque_token()
-_CLOCK_TOLERANCE = timedelta(seconds=10)
 
 
 class RequestRecorder:
     def __init__(self, responses: list[httpx.Response]):
-        self._responses = list(responses)
+        self._responses = iter(responses)
         self.requests: list[httpx.Request] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
-        return self._responses.pop(0)
+        return next(self._responses)
 
 
 def _client(recorder: RequestRecorder) -> RawgClient:
@@ -58,7 +62,6 @@ def test_validation_request_uses_rawgs_published_names():
     assert GENRES_PATH == "/genres"
     assert KEY_PARAM == "key"
     assert PAGE_SIZE_PARAM == "page_size"
-    assert VALIDATION_PAGE_SIZE == 1
     assert RETRY_AFTER_HEADER == "Retry-After"
 
 
@@ -147,7 +150,7 @@ async def test_provider_detail_is_truncated():
         await client.validate_key()
 
     assert exc_info.value.provider_detail is not None
-    assert len(exc_info.value.provider_detail) == MAX_PROVIDER_DETAIL_CHARS + len("...")
+    assert len(exc_info.value.provider_detail) == MAX_PROVIDER_DETAIL_CHARS + len(TRUNCATION_MARK)
 
 
 async def test_parses_retry_after_seconds_header():
@@ -177,7 +180,7 @@ async def test_parses_retry_after_http_date_header():
         await client.validate_key()
 
     assert exc_info.value.retry_after_seconds is not None
-    earliest = (retry_in - _CLOCK_TOLERANCE).total_seconds()
+    earliest = (retry_in - CLOCK_TOLERANCE).total_seconds()
     assert earliest <= exc_info.value.retry_after_seconds <= retry_in.total_seconds()
 
 

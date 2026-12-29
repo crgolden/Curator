@@ -1,24 +1,18 @@
-"""``GET`` and ``PUT`` require a PSN link -- a schedule exists to spend a stored PSN token, so one without a
-link has nothing to act on. ``DELETE`` deliberately does not, and that asymmetry is the point: unlinking
-already removes any schedule, so requiring a link to delete one would make an orphaned schedule
-undeletable by the only person entitled to remove it. The delete is scoped to the caller's own ``sub`` and
-is idempotent, so a caller with no link simply gets a 204 and nothing happens.
-
-Saving a schedule also publishes its first scheduled message; the runtime that consumes it is not this one
-(see ``AGENTS/REPOS/Functions.md`` for the message contract).
-"""
-
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated
+from http import HTTPStatus
+from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 
 from curator.deps import PREFERENCE_NOT_LINKED_DETAIL, require_bearer
 from curator.jobs.queue_publisher import QueuePublisher
-from curator.openapi_responses import BEARER_ERROR_RESPONSES, NOT_FOUND_RESPONSE, SERVICE_UNAVAILABLE_RESPONSE
+from curator.openapi_responses import (
+    BEARER_ERROR_RESPONSES,
+    NOT_FOUND_RESPONSES,
+)
 from curator.persistence.refresh_schedules_repository import (
     Cadence,
     RefreshSchedule,
@@ -28,29 +22,21 @@ from curator.persistence.refresh_schedules_repository import (
 from curator.persistence.repository import Repository
 from curator.token_validation import TokenClaims
 
-router = APIRouter(tags=["refresh-schedule"])
+REFRESH_SCHEDULE_TAG: Final = "refresh-schedule"
+REFRESH_SCHEDULE_PATH: Final = "/me/refresh-schedule"
 
-NO_SCHEDULE_DETAIL = "No refresh schedule configured."
-NO_QUEUE_DETAIL = "Scheduled refreshes are not configured."
+router = APIRouter(tags=[REFRESH_SCHEDULE_TAG])
+
+NO_SCHEDULE_DETAIL: Final = "No refresh schedule configured."
+NO_QUEUE_DETAIL: Final = "Scheduled refreshes are not configured."
 
 
 class RefreshScheduleRequest(BaseModel):
-    """A caller's requested schedule.
-
-    :param ps_plus_watch: Whether each run should also report which titles entered or left the PS Plus
-        catalog, rather than only refreshing entitlements.
-    """
-
     cadence: Cadence
     ps_plus_watch: bool = False
 
 
 class RefreshScheduleResponse(BaseModel):
-    """A caller's stored schedule and the state of its chain.
-
-    :param paused_reason: Why the chain stopped and what the caller must do, or ``None`` while healthy.
-    """
-
     cadence: Cadence
     ps_plus_watch: bool
     next_run_at: datetime
@@ -59,7 +45,7 @@ class RefreshScheduleResponse(BaseModel):
     paused_reason: str | None
 
 
-@router.get("/me/refresh-schedule", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.get(REFRESH_SCHEDULE_PATH, responses=NOT_FOUND_RESPONSES)
 async def get_refresh_schedule(
     request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> RefreshScheduleResponse:
@@ -71,14 +57,11 @@ async def get_refresh_schedule(
     repository: RefreshSchedulesRepository = request.app.state.refresh_schedules_repository
     schedule = await repository.get(claims.sub)
     if schedule is None:
-        raise HTTPException(status_code=404, detail=NO_SCHEDULE_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=NO_SCHEDULE_DETAIL)
     return _response(schedule)
 
 
-@router.put(
-    "/me/refresh-schedule",
-    responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE, 503: SERVICE_UNAVAILABLE_RESPONSE},
-)
+@router.put(REFRESH_SCHEDULE_PATH, responses=NOT_FOUND_RESPONSES)
 async def set_refresh_schedule(
     body: RefreshScheduleRequest,
     request: Request,
@@ -95,7 +78,7 @@ async def set_refresh_schedule(
     await _require_link(request, claims.sub)
     queue_publisher: QueuePublisher | None = request.app.state.queue_publisher
     if queue_publisher is None:
-        raise HTTPException(status_code=503, detail=NO_QUEUE_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.SERVICE_UNAVAILABLE, detail=NO_QUEUE_DETAIL)
 
     repository: RefreshSchedulesRepository = request.app.state.refresh_schedules_repository
     current = await repository.get(claims.sub)
@@ -113,7 +96,7 @@ async def set_refresh_schedule(
     return _response(schedule)
 
 
-@router.delete("/me/refresh-schedule", status_code=204, responses={**BEARER_ERROR_RESPONSES})
+@router.delete(REFRESH_SCHEDULE_PATH, status_code=HTTPStatus.NO_CONTENT, responses=BEARER_ERROR_RESPONSES)
 async def delete_refresh_schedule(
     request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> Response:
@@ -125,13 +108,13 @@ async def delete_refresh_schedule(
     """
     repository: RefreshSchedulesRepository = request.app.state.refresh_schedules_repository
     await repository.delete(claims.sub)
-    return Response(status_code=204)
+    return Response(status_code=HTTPStatus.NO_CONTENT)
 
 
 async def _require_link(request: Request, sub: str) -> None:
     repository: Repository = request.app.state.repository
     if await repository.get_link(sub) is None:
-        raise HTTPException(status_code=404, detail=PREFERENCE_NOT_LINKED_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=PREFERENCE_NOT_LINKED_DETAIL)
 
 
 def _response(schedule: RefreshSchedule) -> RefreshScheduleResponse:

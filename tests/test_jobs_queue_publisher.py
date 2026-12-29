@@ -1,6 +1,3 @@
-"""Tests for QueuePublisher, using hand-written fake Service Bus sender + job-runs repository (no real
-Azure connection, no real database)."""
-
 from __future__ import annotations
 
 import json
@@ -22,9 +19,8 @@ from curator.jobs.queue_publisher import (
     QueuePublisher,
 )
 from curator.jobs.repository import JOB_KIND_ENRICHMENT, JOB_KIND_LIBRARY_REFRESH
-from test_values import lowercase_token, new_identity_sub, new_utc_instant
-
-_TRACE_PARENT_PATTERN = r"^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$"
+from curator.testing.generated import lowercase_token, new_identity_sub, new_utc_instant
+from curator.testing.outside_values import TRACE_PARENT_PATTERN
 
 
 class FakeSender:
@@ -66,15 +62,18 @@ async def test_publish_library_refresh_sends_identity_sub_and_returns_run_id():
     run_id = await publisher.publish_library_refresh(sub)
 
     assert uuid.UUID(run_id)
-    assert len(library_sender.sent) == 1
-    body = json.loads(str(library_sender.sent[0]))
+    (message,) = library_sender.sent
+    body = json.loads(str(message))
     assert body == {RUN_ID_FIELD: run_id, IDENTITY_SUB_FIELD: sub}
     assert job_runs_repository.created == [(run_id, JOB_KIND_LIBRARY_REFRESH, sub)]
 
 
 def test_the_message_fields_and_trace_properties_are_the_names_the_worker_reads():
-    assert (RUN_ID_FIELD, IDENTITY_SUB_FIELD, SCHEDULED_FOR_FIELD) == ("run_id", "identity_sub", "scheduled_for")
-    assert (_TRACE_PARENT_KEY, _DIAGNOSTIC_ID_PROPERTY) == ("traceparent", "Diagnostic-Id")
+    assert RUN_ID_FIELD == "run_id"
+    assert IDENTITY_SUB_FIELD == "identity_sub"
+    assert SCHEDULED_FOR_FIELD == "scheduled_for"
+    assert _TRACE_PARENT_KEY == "traceparent"
+    assert _DIAGNOSTIC_ID_PROPERTY == "Diagnostic-Id"
 
 
 async def test_publish_enrichment_run_sends_to_enrichment_sender_only():
@@ -89,8 +88,8 @@ async def test_publish_enrichment_run_sends_to_enrichment_sender_only():
 
     assert uuid.UUID(run_id)
     assert library_sender.sent == []
-    assert len(enrichment_sender.sent) == 1
-    body = json.loads(str(enrichment_sender.sent[0]))
+    (message,) = enrichment_sender.sent
+    body = json.loads(str(message))
     assert body == {RUN_ID_FIELD: run_id}
     assert job_runs_repository.created == [(run_id, JOB_KIND_ENRICHMENT, None)]
 
@@ -106,14 +105,6 @@ async def test_each_publish_generates_a_distinct_run_id():
 
 @pytest.fixture
 def recording_tracer():
-    """A tracer from its own TracerProvider, never the global one.
-
-    ``inject`` reads the *active span* from the current context, not the global provider, so a local
-    provider is enough -- and registering one globally would fail anyway. Whichever test happens to run
-    first in a worker wins ``set_tracer_provider``; every later call logs "Overriding of current
-    TracerProvider is not allowed" and leaves a ``ProxyTracer`` whose spans have no span context, so the
-    assertions here would fail for a reason that has nothing to do with the code under test.
-    """
     return TracerProvider().get_tracer(lowercase_token())
 
 
@@ -143,7 +134,7 @@ async def test_library_refresh_message_carries_both_property_names_the_worker_re
 
     message = library_sender.sent[0]
     assert _property(message, _DIAGNOSTIC_ID_PROPERTY) == _property(message, _TRACE_PARENT_KEY)
-    assert re.match(_TRACE_PARENT_PATTERN, _property(message, _TRACE_PARENT_KEY))
+    assert re.match(TRACE_PARENT_PATTERN, _property(message, _TRACE_PARENT_KEY))
 
 
 async def test_enrichment_message_carries_trace_context_too(recording_tracer):
@@ -153,7 +144,7 @@ async def test_enrichment_message_carries_trace_context_too(recording_tracer):
     with recording_tracer.start_as_current_span(lowercase_token()):
         await publisher.publish_enrichment_run()
 
-    assert re.match(_TRACE_PARENT_PATTERN, _property(enrichment_sender.sent[0], _TRACE_PARENT_KEY))
+    assert re.match(TRACE_PARENT_PATTERN, _property(enrichment_sender.sent[0], _TRACE_PARENT_KEY))
 
 
 async def test_publish_outside_a_span_sends_a_message_with_no_trace_properties():

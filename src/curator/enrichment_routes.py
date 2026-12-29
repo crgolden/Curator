@@ -1,14 +1,8 @@
-"""``POST`` creates the ``job_runs`` row itself and only then sends the queue message
-(:meth:`curator.jobs.queue_publisher.QueuePublisher.publish_enrichment_run`). That order is the contract:
-a caller may poll ``GET /enrichment/runs/{run_id}`` immediately after the 202 and must not get a 404. This
-is deliberately unlike ``publish_scheduled_library_refresh``, which creates no row -- a schedule's run does
-not exist until the worker actually starts it.
-"""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from http import HTTPStatus
+from typing import Annotated, Any, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
@@ -19,13 +13,23 @@ from curator.jobs.repository import JOB_KIND_ENRICHMENT, JobRunsRepository
 from curator.jobs.staleness import abandoned_run_reason
 from curator.openapi_responses import (
     BEARER_ERROR_RESPONSES,
-    CONFLICT_RESPONSE,
-    NOT_FOUND_RESPONSE,
-    SERVICE_UNAVAILABLE_RESPONSE,
+    NOT_FOUND_OR_CONFLICT_RESPONSES,
+    NOT_FOUND_RESPONSES,
 )
 from curator.token_validation import TokenClaims
 
-router = APIRouter(prefix="/enrichment", tags=["enrichment"])
+ENRICHMENT_TAG: Final = "enrichment"
+ENRICHMENT_RUNS_PATH: Final = "/enrichment/runs"
+ENRICHMENT_RUNS_LATEST_PATH: Final = ENRICHMENT_RUNS_PATH + "/latest"
+ENRICHMENT_RUN_PATH: Final = ENRICHMENT_RUNS_PATH + "/{run_id}"
+ENRICHMENT_RUN_CANCEL_PATH: Final = ENRICHMENT_RUN_PATH + "/cancel"
+
+router = APIRouter(tags=[ENRICHMENT_TAG])
+
+NO_ENRICHMENT_QUEUE_DETAIL: Final = "Enrichment queue is not configured."
+ENRICHMENT_RUN_FINISHED_DETAIL: Final = "This enrichment run has already finished."
+NO_ENRICHMENT_RUN_DETAIL: Final = "No enrichment run has been queued yet."
+
 
 CANCELLED_BY_ADMIN = "An administrator cancelled this enrichment run before it finished."
 ENRICHMENT_RUN_NOUN = "enrichment run"
@@ -33,22 +37,17 @@ ENRICHMENT_RUN_NOT_FOUND_DETAIL = "Enrichment run not found."
 
 
 class EnrichmentRunResponse(BaseModel):
-    """The ``POST /enrichment/runs`` response body."""
-
     run_id: str
 
 
 class EnrichmentRunStatusResponse(BaseModel):
-    """The ``GET /enrichment/runs/latest`` and ``GET /enrichment/runs/{run_id}`` response body -- mirrors
-    ``LibraryRefreshStatusResponse``'s shape (``curator.library_routes``)."""
-
     run_id: str
     status: str
     error: str | None
     result_summary: dict[str, Any] | None
 
 
-@router.post("/runs", status_code=202, responses={**BEARER_ERROR_RESPONSES, 503: SERVICE_UNAVAILABLE_RESPONSE})
+@router.post(ENRICHMENT_RUNS_PATH, status_code=HTTPStatus.ACCEPTED, responses=BEARER_ERROR_RESPONSES)
 async def start_enrichment_run(
     request: Request, _claims: Annotated[TokenClaims, Depends(require_admin)]
 ) -> EnrichmentRunResponse:
@@ -69,15 +68,13 @@ async def start_enrichment_run(
 
     queue_publisher: QueuePublisher | None = request.app.state.queue_publisher
     if queue_publisher is None:
-        raise HTTPException(status_code=503, detail="Enrichment queue is not configured.")
+        raise HTTPException(status_code=HTTPStatus.SERVICE_UNAVAILABLE, detail=NO_ENRICHMENT_QUEUE_DETAIL)
 
     run_id = await queue_publisher.publish_enrichment_run()
     return EnrichmentRunResponse(run_id=run_id)
 
 
-@router.post(
-    "/runs/{run_id}/cancel", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE, 409: CONFLICT_RESPONSE}
-)
+@router.post(ENRICHMENT_RUN_CANCEL_PATH, responses=NOT_FOUND_OR_CONFLICT_RESPONSES)
 async def cancel_enrichment_run(
     request: Request, run_id: str, _claims: Annotated[TokenClaims, Depends(require_admin)]
 ) -> EnrichmentRunStatusResponse:
@@ -94,14 +91,14 @@ async def cancel_enrichment_run(
     job_runs_repository: JobRunsRepository = request.app.state.job_runs_repository
     run = await job_runs_repository.get(run_id)
     if run is None or run.kind != JOB_KIND_ENRICHMENT:
-        raise HTTPException(status_code=404, detail=ENRICHMENT_RUN_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=ENRICHMENT_RUN_NOT_FOUND_DETAIL)
 
     if not await job_runs_repository.cancel(run_id, CANCELLED_BY_ADMIN):
-        raise HTTPException(status_code=409, detail="This enrichment run has already finished.")
+        raise HTTPException(status_code=HTTPStatus.CONFLICT, detail=ENRICHMENT_RUN_FINISHED_DETAIL)
 
     cancelled = await job_runs_repository.get(run_id)
     if cancelled is None:
-        raise HTTPException(status_code=404, detail=ENRICHMENT_RUN_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=ENRICHMENT_RUN_NOT_FOUND_DETAIL)
     return EnrichmentRunStatusResponse(
         run_id=cancelled.run_id,
         status=cancelled.status,
@@ -110,7 +107,7 @@ async def cancel_enrichment_run(
     )
 
 
-@router.get("/runs/latest", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.get(ENRICHMENT_RUNS_LATEST_PATH, responses=NOT_FOUND_RESPONSES)
 async def get_latest_enrichment_run(
     request: Request, _claims: Annotated[TokenClaims, Depends(require_admin)]
 ) -> EnrichmentRunStatusResponse:
@@ -125,13 +122,13 @@ async def get_latest_enrichment_run(
     job_runs_repository: JobRunsRepository = request.app.state.job_runs_repository
     run = await job_runs_repository.get_latest_by_kind(JOB_KIND_ENRICHMENT)
     if run is None:
-        raise HTTPException(status_code=404, detail="No enrichment run has been queued yet.")
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=NO_ENRICHMENT_RUN_DETAIL)
     return EnrichmentRunStatusResponse(
         run_id=run.run_id, status=run.status, error=run.error, result_summary=run.result_summary
     )
 
 
-@router.get("/runs/{run_id}", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.get(ENRICHMENT_RUN_PATH, responses=NOT_FOUND_RESPONSES)
 async def get_enrichment_run_status(
     request: Request, run_id: str, _claims: Annotated[TokenClaims, Depends(require_admin)]
 ) -> EnrichmentRunStatusResponse:
@@ -146,7 +143,7 @@ async def get_enrichment_run_status(
     job_runs_repository: JobRunsRepository = request.app.state.job_runs_repository
     run = await job_runs_repository.get(run_id)
     if run is None or run.kind != JOB_KIND_ENRICHMENT:
-        raise HTTPException(status_code=404, detail=ENRICHMENT_RUN_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=ENRICHMENT_RUN_NOT_FOUND_DETAIL)
     return EnrichmentRunStatusResponse(
         run_id=run.run_id, status=run.status, error=run.error, result_summary=run.result_summary
     )

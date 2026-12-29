@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Coroutine
-from typing import Annotated, Any
+from http import HTTPStatus
+from typing import Annotated, Any, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
@@ -24,12 +25,9 @@ from curator.deps import (
     require_preference,
 )
 from curator.openapi_responses import (
-    BEARER_ERROR_RESPONSES,
-    CONFLICT_RESPONSE,
-    FORBIDDEN_RESPONSE,
-    NOT_FOUND_RESPONSE,
-    UNAUTHORIZED_RESPONSE,
-    UNPROCESSABLE_RESPONSE,
+    NOT_FOUND_OR_CONFLICT_OR_UNPROCESSABLE_RESPONSES,
+    NOT_FOUND_OR_UNPROCESSABLE_RESPONSES,
+    NOT_FOUND_RESPONSES,
 )
 from curator.psn.errors import MutationNotAllowedError, NoPendingFriendRequestError, PsnAuthError
 from curator.psn.identifiers import (
@@ -43,88 +41,80 @@ from curator.psn.safety import CHAT_WRITES, FRIEND_WRITES
 from curator.psn.social_client import SocialClientFactory
 from curator.token_validation import TokenClaims
 
-router = APIRouter(tags=["social"])
+SOCIAL_TAG: Final = "social"
+ME_CHAT_GROUPS_PATH: Final = "/me/chat/groups"
+ME_FRIEND_REQUESTS_PATH: Final = "/me/friend-requests"
+ME_FRIENDS_ONLINE_PATH: Final = "/me/friends/{online_id}"
+ME_CHAT_GROUP_PATH: Final = ME_CHAT_GROUPS_PATH + "/{group_id}"
+ME_FRIEND_REQUESTS_ONLINE_PATH: Final = ME_FRIEND_REQUESTS_PATH + "/{online_id}"
+ME_CHAT_GROUP_INVITEES_PATH: Final = ME_CHAT_GROUP_PATH + "/invitees"
+ME_CHAT_GROUP_MEMBERS_ME_PATH: Final = ME_CHAT_GROUP_PATH + "/members/me"
 
-NO_PENDING_REQUEST_DETAIL = "no_pending_request"
-"""``PUT /me/friends/{online_id}``'s 409 detail when the target has not sent the caller a request."""
-NOTHING_SENT_DETAIL = "nothing sent"
-"""The history detail suffix when a destructive call found nothing to act on and sent no PSN write."""
+router = APIRouter(tags=[SOCIAL_TAG])
+
+
+NO_PENDING_REQUEST_DETAIL: Final = "no_pending_request"
+NOTHING_SENT_DETAIL: Final = "{subject} nothing sent"
+INVITING_DETAIL: Final = "{group_id} inviting {invitee_count}"
+INVITED_DETAIL: Final = "{group_id} invited {invitee_count}"
+LEAVING_DETAIL: Final = "{group_id} leaving"
+LEFT_DETAIL: Final = "{group_id} left"
+MIN_GROUP_NAME_LENGTH: Final = 1
+MAX_GROUP_NAME_LENGTH: Final = 64
 
 
 def nothing_sent_detail(subject: str) -> str:
-    """History detail for a destructive call that found nothing to act on and sent no PSN write."""
-    return f"{subject} {NOTHING_SENT_DETAIL}"
+    return NOTHING_SENT_DETAIL.format(subject=subject)
 
 
 def inviting_detail(group_id: str, invitee_count: int) -> str:
-    """History detail written before an invite reaches PSN."""
-    return f"{group_id} inviting {invitee_count}"
+    return INVITING_DETAIL.format(group_id=group_id, invitee_count=invitee_count)
 
 
 def invited_detail(group_id: str, invitee_count: int) -> str:
-    """History detail once PSN has placed the invitees, naming the group that now holds them."""
-    return f"{group_id} invited {invitee_count}"
+    return INVITED_DETAIL.format(group_id=group_id, invitee_count=invitee_count)
 
 
 def leaving_detail(group_id: str) -> str:
-    """History detail written before a leave reaches PSN."""
-    return f"{group_id} leaving"
+    return LEAVING_DETAIL.format(group_id=group_id)
 
 
 def left_detail(group_id: str) -> str:
-    """History detail once PSN has removed the caller from the group."""
-    return f"{group_id} left"
+    return LEFT_DETAIL.format(group_id=group_id)
 
 
 class CreateGroupRequest(BaseModel):
-    """Body for ``POST /me/chat/groups``."""
-
     online_ids: list[str] = []
     account_ids: list[str] = []
 
 
 class CreateGroupResponse(BaseModel):
-    """The ``POST /me/chat/groups`` response body."""
-
     group_id: str | None
 
 
 class InviteToGroupRequest(BaseModel):
-    """Body for ``POST /me/chat/groups/{group_id}/invitees``."""
-
     online_ids: list[str] = []
     account_ids: list[str] = []
 
 
 class InviteToGroupResponse(BaseModel):
-    """The ``POST /me/chat/groups/{group_id}/invitees`` response body: the group that now holds the
-    invitees, which differs from the path's ``group_id`` when that group was a two-person DM."""
-
     group_id: str | None
 
 
 class RenameGroupRequest(BaseModel):
-    """Body for ``PATCH /me/chat/groups/{group_id}``."""
-
-    name: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=MIN_GROUP_NAME_LENGTH, max_length=MAX_GROUP_NAME_LENGTH)
 
 
 class FriendRequestResponse(BaseModel):
-    """One pending inbound friend request."""
-
     online_id: str | None
     account_id: str
 
 
 class FriendRequestsResponse(BaseModel):
-    """The ``GET /me/friend-requests`` response body."""
-
     requests: list[FriendRequestResponse]
 
 
-@router.get(
-    "/me/friend-requests", responses={**BEARER_ERROR_RESPONSES, 401: UNAUTHORIZED_RESPONSE, 404: NOT_FOUND_RESPONSE}
-)
+@router.get(ME_FRIEND_REQUESTS_PATH, responses=NOT_FOUND_RESPONSES)
 async def list_friend_requests(
     request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> FriendRequestsResponse:
@@ -140,24 +130,18 @@ async def list_friend_requests(
             client = await factory(claims.sub)
             pending = await client.friend_requests()
         except RuntimeError as exc:
-            raise HTTPException(status_code=404, detail=PREFERENCE_NOT_LINKED_DETAIL) from exc
+            raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=PREFERENCE_NOT_LINKED_DETAIL) from exc
         except PsnAuthError as exc:
-            raise HTTPException(status_code=401, detail=PSN_AUTH_FAILED_DETAIL) from exc
+            raise HTTPException(status_code=HTTPStatus.UNAUTHORIZED, detail=PSN_AUTH_FAILED_DETAIL) from exc
     return FriendRequestsResponse(
         requests=[FriendRequestResponse(online_id=user.online_id, account_id=user.account_id) for user in pending]
     )
 
 
 @router.post(
-    "/me/friend-requests/{online_id}",
-    status_code=204,
-    responses={
-        **BEARER_ERROR_RESPONSES,
-        401: UNAUTHORIZED_RESPONSE,
-        403: FORBIDDEN_RESPONSE,
-        404: NOT_FOUND_RESPONSE,
-        422: UNPROCESSABLE_RESPONSE,
-    },
+    ME_FRIEND_REQUESTS_ONLINE_PATH,
+    status_code=HTTPStatus.NO_CONTENT,
+    responses=NOT_FOUND_OR_UNPROCESSABLE_RESPONSES,
 )
 async def send_friend_request(
     online_id: str, request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
@@ -173,20 +157,13 @@ async def send_friend_request(
     async with recorded(request_recorder(request), claims.sub, ACTION_FRIEND_REQUEST_SENT, online_id):
         service = await _service(request, claims.sub)
         await _run(service.send_friend_request(online_id))
-    return Response(status_code=204)
+    return Response(status_code=HTTPStatus.NO_CONTENT)
 
 
 @router.put(
-    "/me/friends/{online_id}",
-    status_code=204,
-    responses={
-        **BEARER_ERROR_RESPONSES,
-        401: UNAUTHORIZED_RESPONSE,
-        403: FORBIDDEN_RESPONSE,
-        404: NOT_FOUND_RESPONSE,
-        409: CONFLICT_RESPONSE,
-        422: UNPROCESSABLE_RESPONSE,
-    },
+    ME_FRIENDS_ONLINE_PATH,
+    status_code=HTTPStatus.NO_CONTENT,
+    responses=NOT_FOUND_OR_CONFLICT_OR_UNPROCESSABLE_RESPONSES,
 )
 async def accept_friend(
     online_id: str, request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
@@ -204,20 +181,14 @@ async def accept_friend(
         try:
             await _run(service.accept_friend_request(online_id))
         except NoPendingFriendRequestError as exc:
-            raise HTTPException(status_code=409, detail=NO_PENDING_REQUEST_DETAIL) from exc
-    return Response(status_code=204)
+            raise HTTPException(status_code=HTTPStatus.CONFLICT, detail=NO_PENDING_REQUEST_DETAIL) from exc
+    return Response(status_code=HTTPStatus.NO_CONTENT)
 
 
 @router.delete(
-    "/me/friends/{online_id}",
-    status_code=204,
-    responses={
-        **BEARER_ERROR_RESPONSES,
-        401: UNAUTHORIZED_RESPONSE,
-        403: FORBIDDEN_RESPONSE,
-        404: NOT_FOUND_RESPONSE,
-        422: UNPROCESSABLE_RESPONSE,
-    },
+    ME_FRIENDS_ONLINE_PATH,
+    status_code=HTTPStatus.NO_CONTENT,
+    responses=NOT_FOUND_OR_UNPROCESSABLE_RESPONSES,
 )
 async def remove_friend(
     online_id: str, request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
@@ -237,18 +208,12 @@ async def remove_friend(
         service = await _service(request, claims.sub)
         if not await _run(service.remove_friend(online_id=online_id)):
             entry.detail = nothing_sent_detail(online_id)
-    return Response(status_code=204)
+    return Response(status_code=HTTPStatus.NO_CONTENT)
 
 
 @router.post(
-    "/me/chat/groups",
-    responses={
-        **BEARER_ERROR_RESPONSES,
-        401: UNAUTHORIZED_RESPONSE,
-        403: FORBIDDEN_RESPONSE,
-        404: NOT_FOUND_RESPONSE,
-        422: UNPROCESSABLE_RESPONSE,
-    },
+    ME_CHAT_GROUPS_PATH,
+    responses=NOT_FOUND_OR_UNPROCESSABLE_RESPONSES,
 )
 async def create_chat_group(
     body: CreateGroupRequest, request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
@@ -270,15 +235,9 @@ async def create_chat_group(
 
 
 @router.patch(
-    "/me/chat/groups/{group_id}",
-    status_code=204,
-    responses={
-        **BEARER_ERROR_RESPONSES,
-        401: UNAUTHORIZED_RESPONSE,
-        403: FORBIDDEN_RESPONSE,
-        404: NOT_FOUND_RESPONSE,
-        422: UNPROCESSABLE_RESPONSE,
-    },
+    ME_CHAT_GROUP_PATH,
+    status_code=HTTPStatus.NO_CONTENT,
+    responses=NOT_FOUND_OR_UNPROCESSABLE_RESPONSES,
 )
 async def rename_chat_group(
     group_id: str,
@@ -297,18 +256,12 @@ async def rename_chat_group(
     async with recorded(request_recorder(request), claims.sub, ACTION_CHAT_GROUP_RENAMED, group_id):
         service = await _service(request, claims.sub)
         await _run(service.rename_group(group_id, body.name))
-    return Response(status_code=204)
+    return Response(status_code=HTTPStatus.NO_CONTENT)
 
 
 @router.post(
-    "/me/chat/groups/{group_id}/invitees",
-    responses={
-        **BEARER_ERROR_RESPONSES,
-        401: UNAUTHORIZED_RESPONSE,
-        403: FORBIDDEN_RESPONSE,
-        404: NOT_FOUND_RESPONSE,
-        422: UNPROCESSABLE_RESPONSE,
-    },
+    ME_CHAT_GROUP_INVITEES_PATH,
+    responses=NOT_FOUND_OR_UNPROCESSABLE_RESPONSES,
 )
 async def invite_to_chat_group(
     group_id: str,
@@ -343,15 +296,9 @@ async def invite_to_chat_group(
 
 
 @router.delete(
-    "/me/chat/groups/{group_id}/members/me",
-    status_code=204,
-    responses={
-        **BEARER_ERROR_RESPONSES,
-        401: UNAUTHORIZED_RESPONSE,
-        403: FORBIDDEN_RESPONSE,
-        404: NOT_FOUND_RESPONSE,
-        422: UNPROCESSABLE_RESPONSE,
-    },
+    ME_CHAT_GROUP_MEMBERS_ME_PATH,
+    status_code=HTTPStatus.NO_CONTENT,
+    responses=NOT_FOUND_OR_UNPROCESSABLE_RESPONSES,
 )
 async def leave_chat_group(
     group_id: str, request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
@@ -372,14 +319,14 @@ async def leave_chat_group(
         service = await _service(request, claims.sub)
         left = await _run(service.leave_group(group_id))
         entry.detail = left_detail(group_id) if left else nothing_sent_detail(group_id)
-    return Response(status_code=204)
+    return Response(status_code=HTTPStatus.NO_CONTENT)
 
 
 def _valid(validator: Callable[[str], str], value: str) -> str:
     try:
         return validator(value)
     except InvalidPsnIdentifierError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=HTTPStatus.UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
 
 async def _service(request: Request, sub: str) -> MutationService:
@@ -387,13 +334,13 @@ async def _service(request: Request, sub: str) -> MutationService:
     try:
         return await factory(sub)
     except RuntimeError as exc:
-        raise HTTPException(status_code=404, detail=PREFERENCE_NOT_LINKED_DETAIL) from exc
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=PREFERENCE_NOT_LINKED_DETAIL) from exc
 
 
 async def _run[T](awaitable: Coroutine[Any, Any, T]) -> T:
     try:
         return await awaitable
     except MutationNotAllowedError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+        raise HTTPException(status_code=HTTPStatus.FORBIDDEN, detail=str(exc)) from exc
     except PsnAuthError as exc:
-        raise HTTPException(status_code=401, detail=PSN_AUTH_FAILED_DETAIL) from exc
+        raise HTTPException(status_code=HTTPStatus.UNAUTHORIZED, detail=PSN_AUTH_FAILED_DETAIL) from exc

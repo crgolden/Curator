@@ -1,5 +1,3 @@
-"""Tests for POST /library/refresh, using create_app() with a fake QueuePublisher."""
-
 from __future__ import annotations
 
 import uuid
@@ -22,58 +20,34 @@ from curator.jobs.repository import (
     TERMINAL_STATUSES,
 )
 from curator.jobs.staleness import STALE_RUN_THRESHOLD, lease_lapsed_reason, no_progress_reason
-from curator.library.repository import (
-    HIDDEN_EXCLUDE,
-    HIDDEN_ONLY,
-    LIBRARY_SOURCE_PSN,
-    SORT_BY_PERCENT_COMPLETED,
-    SORT_BY_RAWG_RATING,
-    TROPHY_MATCHED,
-    TROPHY_NOT_ATTEMPTED,
-    TROPHY_UNMATCHED,
-)
+from curator.library.repository import LIBRARY_SOURCE_PSN, HiddenFilter, LibrarySortField, TrophyMatch
 from curator.library_routes import (
-    _ALREADY_OWNED_DETAIL,
+    ALREADY_OWNED_DETAIL,
     LIBRARY_REFRESH_RUN_NOUN,
-    SEARCH_TERM_PARAM,
-    TROPHY_PROGRESS_HARVEST_OFF,
-    TROPHY_PROGRESS_NEVER_REFRESHED,
-    TROPHY_PROGRESS_NO_LINK,
-    TROPHY_PROGRESS_OFF,
-    TROPHY_PROGRESS_ON,
-    TROPHY_PROGRESS_PENDING,
     LibraryGameResponse,
     LibraryGenresResponse,
     LibraryPageResponse,
     LibraryRefreshResponse,
     LibraryRefreshStatusResponse,
     ManualGameRequest,
+    TrophyProgressReason,
     TrophyProgressResponse,
+    TrophyProgressState,
 )
+from curator.openapi_responses import error_detail
 from curator.persistence.crypto import TokenCrypto
-from curator.psn.title_platform import PS3, PS4, PS5, PSVITA, platform_vocabulary_message
+from curator.psn.title_platform import ConsolePlatform, platform_vocabulary_message
 from curator.query_params import (
     GENRE_PARAM,
     HIDDEN_PARAM,
     LIMIT_PARAM,
     OFFSET_PARAM,
-    SORT_ASC,
-    SORT_DESC,
+    SEARCH_PARAM,
     SORT_DIR_PARAM,
     SORT_PARAM,
+    SortDirection,
 )
-from test_routes import (
-    FakeAgentFactory,
-    FakeRepository,
-    FakeTokenValidator,
-    _bearer,
-    _claims,
-    _make_settings,
-    _path,
-    _seed_link,
-)
-from test_trophy_routes import FakeTrophyClient, FakeTrophyClientFactory
-from test_values import (
+from curator.testing.generated import (
     lowercase_token,
     new_cover_image_url,
     new_game_id,
@@ -96,12 +70,26 @@ from test_values import (
     token_from_first_half_of_alphabet,
     token_from_second_half_of_alphabet,
 )
+from curator.testing.outside_values import RATE_LIMITED_STATUS
+from test_routes import (
+    FakeAgentFactory,
+    FakeRepository,
+    FakeTokenValidator,
+    _bearer,
+    _claims,
+    _make_settings,
+    _path,
+    _seed_link,
+)
+from test_trophy_routes import FakeTrophyClient, FakeTrophyClientFactory
 
 SUB_A = new_identity_sub()
 SUB_B = new_identity_sub()
 TOKEN_A = new_opaque_token()
 RUN_ID = new_run_id()
 GAME_ID = new_game_id()
+NONE_HIDDEN = 0
+NO_GAMES = 0
 
 
 class FakePublisher:
@@ -177,7 +165,7 @@ class FakeLibraryGameView:
         source=LIBRARY_SOURCE_PSN,
         cover_image_url=None,
         platforms=(),
-        trophy_match=TROPHY_NOT_ATTEMPTED,
+        trophy_match=TrophyMatch.NOT_ATTEMPTED,
     ):
         self.game_id = game_id
         self.title = title
@@ -199,12 +187,6 @@ class FakeLibraryGameView:
 
 
 class FakeLibraryRepository:
-    """Route-level stand-in that reimplements search/genre/sort/paging in memory so the route's own
-    parameter plumbing can be exercised. It proves nothing about the SQL: the production predicates live
-    in ``curator.library.repository`` and are asserted on their query text in
-    ``tests/test_library_repository.py`` (ILIKE, ``gen.name = %s``, and the NULLS LAST ordering
-    on both sortable enrichment columns)."""
-
     def __init__(
         self,
         games_by_sub=None,
@@ -237,7 +219,7 @@ class FakeLibraryRepository:
         self.hidden.discard((identity_sub, game_id))
 
     async def count_hidden(self, identity_sub):
-        return sum(1 for sub, _game in self.hidden if sub == identity_sub)
+        return len([game for sub, game in self.hidden if sub == identity_sub])
 
     async def list_entries_with_enrichment(
         self,
@@ -249,19 +231,19 @@ class FakeLibraryRepository:
         sort_dir,
         limit,
         offset,
-        hidden=HIDDEN_EXCLUDE,
+        hidden=HiddenFilter.EXCLUDE,
     ):
         self.hidden_filters.append(hidden)
         games = list(self._games_by_sub.get(identity_sub, []))
         hidden_ids = {game for sub, game in self.hidden if sub == identity_sub}
-        games = [g for g in games if (g.game_id in hidden_ids) == (hidden == HIDDEN_ONLY)]
+        games = [g for g in games if (g.game_id in hidden_ids) == (hidden == HiddenFilter.ONLY)]
         if search:
             games = [g for g in games if search.lower() in g.title.lower()]
         if genre:
             games = [g for g in games if g.genre == genre]
 
         attr = sort
-        reverse = sort_dir == "desc"
+        reverse = sort_dir == SortDirection.DESC
         games.sort(key=lambda g: (getattr(g, attr) is None, getattr(g, attr), g.title), reverse=False)
         if reverse:
             non_null = [g for g in games if getattr(g, attr) is not None]
@@ -281,9 +263,6 @@ class FakeLibraryRepository:
         return self.manual_upsert_writes
 
     async def delete_manual_entry(self, identity_sub, game_id):
-        """Mirrors the production predicate's reach: the row goes only when it is the caller's own AND
-        carries ``source = 'manual'``. A PSN-sourced row and an absent one are indistinguishable to the
-        caller, which is why both leave ``psn_rows`` untouched and report the same ``False``."""
         row = (identity_sub, game_id)
         if row not in self.manual_rows:
             return False
@@ -346,16 +325,15 @@ def test_add_manual_game_records_every_platform_the_caller_named():
 
     response = client.post(
         _path(client, library_routes.add_manual_game),
-        json=ManualGameRequest(game_id=GAME_ID, platforms=[PS3, PSVITA]).model_dump(),
+        json=ManualGameRequest(game_id=GAME_ID, platforms=[ConsolePlatform.PS3, ConsolePlatform.PSVITA]).model_dump(),
         headers=_bearer(TOKEN_A),
     )
 
     assert response.status_code == HTTPStatus.NO_CONTENT
-    assert library.manual_entries == [(SUB_A, GAME_ID, (PS3, PSVITA), None)]
+    assert library.manual_entries == [(SUB_A, GAME_ID, (ConsolePlatform.PS3, ConsolePlatform.PSVITA), None)]
 
 
 def test_add_manual_game_still_accepts_the_deprecated_boolean_pair():
-    """Librarian sends native_ps5/ps4_eligible today, so dropping them would break the running client."""
     client, library = _build_manual()
 
     response = client.post(
@@ -365,7 +343,7 @@ def test_add_manual_game_still_accepts_the_deprecated_boolean_pair():
     )
 
     assert response.status_code == HTTPStatus.NO_CONTENT
-    assert library.manual_entries[0][2] == (PS5, PS4)
+    assert library.manual_entries == [(SUB_A, GAME_ID, (ConsolePlatform.PS5, ConsolePlatform.PS4), None)]
 
 
 def test_add_manual_game_does_not_duplicate_a_platform_named_both_ways():
@@ -373,15 +351,14 @@ def test_add_manual_game_does_not_duplicate_a_platform_named_both_ways():
 
     client.post(
         _path(client, library_routes.add_manual_game),
-        json=ManualGameRequest(game_id=GAME_ID, platforms=[PS5], native_ps5=True).model_dump(),
+        json=ManualGameRequest(game_id=GAME_ID, platforms=[ConsolePlatform.PS5], native_ps5=True).model_dump(),
         headers=_bearer(TOKEN_A),
     )
 
-    assert library.manual_entries[0][2] == (PS5,)
+    assert library.manual_entries == [(SUB_A, GAME_ID, (ConsolePlatform.PS5,), None)]
 
 
 def test_add_manual_game_derives_the_platform_from_the_catalogs_own_title_id():
-    """A PS3 disc has no boolean to set and the client has no reason to know PSN's prefix table."""
     client, library = _build_manual(title_ids_by_game={GAME_ID: new_ps3_title_id()})
 
     response = client.post(
@@ -391,7 +368,7 @@ def test_add_manual_game_derives_the_platform_from_the_catalogs_own_title_id():
     )
 
     assert response.status_code == HTTPStatus.NO_CONTENT
-    assert library.manual_entries[0][2] == (PS3,)
+    assert library.manual_entries == [(SUB_A, GAME_ID, (ConsolePlatform.PS3,), None)]
 
 
 def test_a_caller_supplied_platform_wins_over_the_derived_one():
@@ -399,16 +376,14 @@ def test_a_caller_supplied_platform_wins_over_the_derived_one():
 
     client.post(
         _path(client, library_routes.add_manual_game),
-        json=ManualGameRequest(game_id=GAME_ID, platforms=[PS5]).model_dump(),
+        json=ManualGameRequest(game_id=GAME_ID, platforms=[ConsolePlatform.PS5]).model_dump(),
         headers=_bearer(TOKEN_A),
     )
 
-    assert library.manual_entries[0][2] == (PS5,)
+    assert library.manual_entries == [(SUB_A, GAME_ID, (ConsolePlatform.PS5,), None)]
 
 
 def test_add_manual_game_records_no_platform_when_the_prefix_is_not_a_title():
-    """NPIA is PS Plus SKUs and their reward children, not a PS3 prefix -- deriving one would put a
-    discount coupon's platform on a real game."""
     client, library = _build_manual(title_ids_by_game={GAME_ID: new_ps_plus_sku_title_id()})
 
     client.post(
@@ -417,13 +392,10 @@ def test_add_manual_game_records_no_platform_when_the_prefix_is_not_a_title():
         headers=_bearer(TOKEN_A),
     )
 
-    assert library.manual_entries[0][2] == ()
+    assert library.manual_entries == [(SUB_A, GAME_ID, (), None)]
 
 
 def test_adding_a_game_the_caller_already_holds_from_psn_says_so_instead_of_reporting_success():
-    """The ON CONFLICT guard declines to touch a PSN-sourced row, and answering 204 anyway told the user
-    their game had been added. A lapsed entitlement is exactly this shape: the row is inactive and carries
-    no art or scores, so the game reads as absent right until the add quietly does nothing."""
     client, _library = _build_manual(manual_upsert_writes=False)
 
     response = client.post(
@@ -433,7 +405,7 @@ def test_adding_a_game_the_caller_already_holds_from_psn_says_so_instead_of_repo
     )
 
     assert response.status_code == HTTPStatus.CONFLICT
-    assert response.json()["detail"] == _ALREADY_OWNED_DETAIL
+    assert error_detail(response.json()) == ALREADY_OWNED_DETAIL
 
 
 def test_add_manual_game_rejects_a_platform_outside_the_vocabulary():
@@ -446,7 +418,7 @@ def test_add_manual_game_rejects_a_platform_outside_the_vocabulary():
     )
 
     assert response.status_code == HTTPStatus.BAD_REQUEST
-    assert response.json()["detail"] == platform_vocabulary_message()
+    assert error_detail(response.json()) == platform_vocabulary_message()
     assert library.manual_entries == []
 
 
@@ -482,10 +454,6 @@ def test_removing_a_manually_added_game_deletes_it():
 
 
 def test_removing_a_psn_sourced_game_is_refused_rather_than_deleting_it():
-    """A PSN entitlement is re-ingested by the next library refresh, so honouring the delete would remove
-    the row until the refresh silently put it back. Only a manually-added row is the caller's to remove --
-    the guard is the ``source = 'manual'`` predicate, and this is the only test that exercises it through
-    the route rather than by reading the query text."""
     client, library = _build_removable(psn_rows=[(SUB_A, GAME_ID)])
 
     response = client.delete(
@@ -497,7 +465,6 @@ def test_removing_a_psn_sourced_game_is_refused_rather_than_deleting_it():
 
 
 def test_removing_another_callers_manual_game_leaves_it_alone():
-    """The route keys off the token's own sub, so naming someone else's game reads as absent."""
     client, library = _build_removable(manual_rows=[(SUB_B, GAME_ID)])
 
     response = client.delete(
@@ -509,7 +476,6 @@ def test_removing_another_callers_manual_game_leaves_it_alone():
 
 
 def test_an_unknown_game_reports_404_even_when_the_platform_is_also_wrong():
-    """Which error a caller sees must not depend on validation order, so the resource check stays first."""
     client, library = _build_manual(known_games=())
 
     response = client.post(
@@ -605,7 +571,7 @@ def test_a_stale_non_terminal_run_is_superseded_not_returned():
         stale_run_id,
         JOB_KIND_LIBRARY_REFRESH,
         SUB_A,
-        "rate_limited",
+        RATE_LIMITED_STATUS,
         updated_at=datetime.now(UTC) - STALE_RUN_THRESHOLD - new_short_interval(),
     )
     job_runs_repository = FakeJobRunsRepository([stale])
@@ -681,7 +647,7 @@ def test_a_run_within_the_staleness_threshold_is_not_superseded_even_while_rate_
         waiting_run_id,
         JOB_KIND_LIBRARY_REFRESH,
         SUB_A,
-        "rate_limited",
+        RATE_LIMITED_STATUS,
         updated_at=datetime.now(UTC) - STALE_RUN_THRESHOLD + new_short_interval(),
     )
     job_runs_repository = FakeJobRunsRepository([waiting])
@@ -777,7 +743,9 @@ def test_get_library_reports_trophy_progress_off_for_an_unlinked_caller():
         client.get(_path(client, library_routes.get_library), headers=_bearer(TOKEN_A)).json()
     )
 
-    assert body.trophy_progress == TrophyProgressResponse(state=TROPHY_PROGRESS_OFF, reason=TROPHY_PROGRESS_NO_LINK)
+    assert body.trophy_progress == TrophyProgressResponse(
+        state=TrophyProgressState.OFF, reason=TrophyProgressReason.NO_LINK
+    )
 
 
 def test_get_library_reports_trophy_progress_off_when_harvesting_is_disabled():
@@ -790,7 +758,9 @@ def test_get_library_reports_trophy_progress_off_when_harvesting_is_disabled():
         client.get(_path(client, library_routes.get_library), headers=_bearer(TOKEN_A)).json()
     )
 
-    assert body.trophy_progress == TrophyProgressResponse(state=TROPHY_PROGRESS_OFF, reason=TROPHY_PROGRESS_HARVEST_OFF)
+    assert body.trophy_progress == TrophyProgressResponse(
+        state=TrophyProgressState.OFF, reason=TrophyProgressReason.HARVEST_OFF
+    )
 
 
 def test_get_library_withholds_a_stored_percentage_while_harvesting_is_off():
@@ -805,7 +775,7 @@ def test_get_library_withholds_a_stored_percentage_while_harvesting_is_off():
         client.get(_path(client, library_routes.get_library), headers=_bearer(TOKEN_A)).json()
     )
 
-    assert body.trophy_progress.state == TROPHY_PROGRESS_OFF
+    assert body.trophy_progress.state == TrophyProgressState.OFF
     assert body.games[0].percent_completed is None
 
 
@@ -823,7 +793,7 @@ def test_get_library_serves_a_stored_percentage_while_harvesting_is_on():
         client.get(_path(client, library_routes.get_library), headers=_bearer(TOKEN_A)).json()
     )
 
-    assert body.trophy_progress.state == TROPHY_PROGRESS_ON
+    assert body.trophy_progress.state == TrophyProgressState.ON
     assert body.games[0].percent_completed == stored_percent
 
 
@@ -840,7 +810,7 @@ def test_get_library_reports_trophy_progress_pending_until_a_refresh_has_fetched
     )
 
     assert body.trophy_progress == TrophyProgressResponse(
-        state=TROPHY_PROGRESS_PENDING, reason=TROPHY_PROGRESS_NEVER_REFRESHED
+        state=TrophyProgressState.PENDING, reason=TrophyProgressReason.NEVER_REFRESHED
     )
 
 
@@ -856,13 +826,13 @@ def test_get_library_reports_trophy_progress_on_once_a_refresh_has_fetched_progr
         client.get(_path(client, library_routes.get_library), headers=_bearer(TOKEN_A)).json()
     )
 
-    assert body.trophy_progress == TrophyProgressResponse(state=TROPHY_PROGRESS_ON, reason=None)
+    assert body.trophy_progress == TrophyProgressResponse(state=TrophyProgressState.ON, reason=None)
 
 
 def test_get_library_carries_each_rows_trophy_match_state():
     games = [
-        FakeLibraryGameView(new_game_id(), token_from_first_half_of_alphabet(), trophy_match=TROPHY_MATCHED),
-        FakeLibraryGameView(new_game_id(), token_from_second_half_of_alphabet(), trophy_match=TROPHY_UNMATCHED),
+        FakeLibraryGameView(new_game_id(), token_from_first_half_of_alphabet(), trophy_match=TrophyMatch.MATCHED),
+        FakeLibraryGameView(new_game_id(), token_from_second_half_of_alphabet(), trophy_match=TrophyMatch.UNMATCHED),
     ]
     client, validator, _publisher = _build(library_repository=FakeLibraryRepository({SUB_A: games}))
     validator.register(TOKEN_A, _claims(sub=SUB_A))
@@ -871,7 +841,7 @@ def test_get_library_carries_each_rows_trophy_match_state():
         client.get(_path(client, library_routes.get_library), headers=_bearer(TOKEN_A)).json()
     )
 
-    assert [row.trophy_match for row in body.games] == [TROPHY_MATCHED, TROPHY_UNMATCHED]
+    assert [row.trophy_match for row in body.games] == [TrophyMatch.MATCHED, TrophyMatch.UNMATCHED]
 
 
 def test_hiding_a_held_game_removes_it_from_the_library_and_counts_it():
@@ -888,8 +858,9 @@ def test_hiding_a_held_game_removes_it_from_the_library_and_counts_it():
 
     assert hide.status_code == HTTPStatus.NO_CONTENT
     assert [row.game_id for row in body.games] == [kept_id]
-    assert body.hidden_count == 1
-    assert library.hidden_filters[-1] == HIDDEN_EXCLUDE
+    assert body.hidden_count == len(library.hidden)
+    assert library.hidden == {(SUB_A, hidden_id)}
+    assert library.hidden_filters[-1] == HiddenFilter.EXCLUDE
 
 
 def test_hiding_a_game_the_caller_does_not_hold_is_404():
@@ -913,7 +884,9 @@ def test_the_hidden_view_lists_only_hidden_games_and_unhiding_is_idempotent():
 
     body = LibraryPageResponse.model_validate(
         client.get(
-            _path(client, library_routes.get_library), params={HIDDEN_PARAM: HIDDEN_ONLY}, headers=_bearer(TOKEN_A)
+            _path(client, library_routes.get_library),
+            params={HIDDEN_PARAM: HiddenFilter.ONLY},
+            headers=_bearer(TOKEN_A),
         ).json()
     )
     first = client.delete(_path(client, library_routes.unhide_game, game_id=hidden_id), headers=_bearer(TOKEN_A))
@@ -925,7 +898,7 @@ def test_the_hidden_view_lists_only_hidden_games_and_unhiding_is_idempotent():
     assert [row.game_id for row in body.games] == [hidden_id]
     assert (first.status_code, second.status_code) == (HTTPStatus.NO_CONTENT, HTTPStatus.NO_CONTENT)
     assert [row.game_id for row in after.games] == [visible_id, hidden_id]
-    assert after.hidden_count == 0
+    assert after.hidden_count == NONE_HIDDEN
 
 
 def test_get_library_requires_bearer_token():
@@ -935,10 +908,6 @@ def test_get_library_requires_bearer_token():
 
 
 def test_get_library_returns_callers_own_games_with_ratings_and_genre():
-    """The two rows pair the three provenance booleans against the ratings anti-correlated on purpose:
-    the first carries a ``psn_rating`` with ``psn_enriched`` false (0049 deliberately backfilled nothing, so
-    every row enriched before it reads false), and the second carries no rating at all with ``psn_enriched``
-    true. A response field reconstructed from ``psn_rating`` is wrong on both."""
     rated_id, store_enriched_id = new_game_id(), new_game_id()
     rated_title, store_enriched_title = token_from_first_half_of_alphabet(), token_from_second_half_of_alphabet()
     genre = new_genre_name()
@@ -958,7 +927,7 @@ def test_get_library_returns_callers_own_games_with_ratings_and_genre():
             opencritic_enriched=True,
             psn_enriched=False,
             cover_image_url=cover_image_url,
-            platforms=(PS5, PS4),
+            platforms=(ConsolePlatform.PS5, ConsolePlatform.PS4),
         ),
         FakeLibraryGameView(
             store_enriched_id, store_enriched_title, rawg_enriched=False, opencritic_enriched=False, psn_enriched=True
@@ -987,8 +956,8 @@ def test_get_library_returns_callers_own_games_with_ratings_and_genre():
                 percent_completed=None,
                 source=LIBRARY_SOURCE_PSN,
                 cover_image_url=cover_image_url,
-                platforms=[PS5, PS4],
-                trophy_match=TROPHY_NOT_ATTEMPTED,
+                platforms=[ConsolePlatform.PS5, ConsolePlatform.PS4],
+                trophy_match=TrophyMatch.NOT_ATTEMPTED,
             ),
             LibraryGameResponse(
                 game_id=store_enriched_id,
@@ -1006,26 +975,34 @@ def test_get_library_returns_callers_own_games_with_ratings_and_genre():
                 source=LIBRARY_SOURCE_PSN,
                 cover_image_url=None,
                 platforms=[],
-                trophy_match=TROPHY_NOT_ATTEMPTED,
+                trophy_match=TrophyMatch.NOT_ATTEMPTED,
             ),
         ],
         total=len(games),
-        trophy_progress=TrophyProgressResponse(state=TROPHY_PROGRESS_OFF, reason=TROPHY_PROGRESS_NO_LINK),
-        hidden_count=0,
+        trophy_progress=TrophyProgressResponse(state=TrophyProgressState.OFF, reason=TrophyProgressReason.NO_LINK),
+        hidden_count=NONE_HIDDEN,
     )
 
 
 def test_get_library_preserves_platform_order_from_the_repository():
-    """Platforms arrive ordered newest-first by ``platforms.sort_order``; the route must not re-sort
-    them into alphabetical order, which would read PS3 before PS5."""
-    games = [FakeLibraryGameView(new_game_id(), new_game_title(), platforms=(PS4, PS3, PSVITA))]
+    games = [
+        FakeLibraryGameView(
+            new_game_id(),
+            new_game_title(),
+            platforms=(ConsolePlatform.PS4, ConsolePlatform.PS3, ConsolePlatform.PSVITA),
+        )
+    ]
     client, validator, _publisher = _build(library_repository=FakeLibraryRepository({SUB_A: games}))
     validator.register(TOKEN_A, _claims(sub=SUB_A))
 
     response = client.get(_path(client, library_routes.get_library), headers=_bearer(TOKEN_A))
 
     assert response.status_code == HTTPStatus.OK
-    assert LibraryPageResponse.model_validate(response.json()).games[0].platforms == [PS4, PS3, PSVITA]
+    assert LibraryPageResponse.model_validate(response.json()).games[0].platforms == [
+        ConsolePlatform.PS4,
+        ConsolePlatform.PS3,
+        ConsolePlatform.PSVITA,
+    ]
 
 
 def test_get_library_flags_a_game_the_caller_lost_access_to():
@@ -1053,9 +1030,9 @@ def test_get_library_returns_empty_page_for_a_user_with_no_entries():
     assert response.status_code == HTTPStatus.OK
     assert LibraryPageResponse.model_validate(response.json()) == LibraryPageResponse(
         games=[],
-        total=0,
-        trophy_progress=TrophyProgressResponse(state=TROPHY_PROGRESS_OFF, reason=TROPHY_PROGRESS_NO_LINK),
-        hidden_count=0,
+        total=NO_GAMES,
+        trophy_progress=TrophyProgressResponse(state=TrophyProgressState.OFF, reason=TrophyProgressReason.NO_LINK),
+        hidden_count=NONE_HIDDEN,
     )
 
 
@@ -1079,12 +1056,12 @@ def test_get_library_search_filters_by_title_substring_case_insensitively():
     validator.register(TOKEN_A, _claims(sub=SUB_A))
 
     response = client.get(
-        _path(client, library_routes.get_library), params={SEARCH_TERM_PARAM: search_term}, headers=_bearer(TOKEN_A)
+        _path(client, library_routes.get_library), params={SEARCH_PARAM: search_term}, headers=_bearer(TOKEN_A)
     )
 
     body = LibraryPageResponse.model_validate(response.json())
     assert [g.title for g in body.games] == [matching_title]
-    assert body.total == 1
+    assert body.total == len(body.games)
 
 
 def test_get_library_genre_filters_exact_match():
@@ -1103,7 +1080,7 @@ def test_get_library_genre_filters_exact_match():
 
     body = LibraryPageResponse.model_validate(response.json())
     assert [g.title for g in body.games] == [matching_title]
-    assert body.total == 1
+    assert body.total == len(body.games)
 
 
 def test_get_library_sort_by_rating_nulls_last_ascending_and_descending():
@@ -1120,7 +1097,7 @@ def test_get_library_sort_by_rating_nulls_last_ascending_and_descending():
     asc = LibraryPageResponse.model_validate(
         client.get(
             _path(client, library_routes.get_library),
-            params={SORT_PARAM: SORT_BY_RAWG_RATING, SORT_DIR_PARAM: SORT_ASC},
+            params={SORT_PARAM: LibrarySortField.RAWG_RATING, SORT_DIR_PARAM: SortDirection.ASC},
             headers=_bearer(TOKEN_A),
         ).json()
     )
@@ -1129,7 +1106,7 @@ def test_get_library_sort_by_rating_nulls_last_ascending_and_descending():
     desc = LibraryPageResponse.model_validate(
         client.get(
             _path(client, library_routes.get_library),
-            params={SORT_PARAM: SORT_BY_RAWG_RATING, SORT_DIR_PARAM: SORT_DESC},
+            params={SORT_PARAM: LibrarySortField.RAWG_RATING, SORT_DIR_PARAM: SortDirection.DESC},
             headers=_bearer(TOKEN_A),
         ).json()
     )
@@ -1150,7 +1127,7 @@ def test_get_library_sort_by_percent_completed_nulls_last_ascending_and_descendi
     asc = LibraryPageResponse.model_validate(
         client.get(
             _path(client, library_routes.get_library),
-            params={SORT_PARAM: SORT_BY_PERCENT_COMPLETED, SORT_DIR_PARAM: SORT_ASC},
+            params={SORT_PARAM: LibrarySortField.PERCENT_COMPLETED, SORT_DIR_PARAM: SortDirection.ASC},
             headers=_bearer(TOKEN_A),
         ).json()
     )
@@ -1159,7 +1136,7 @@ def test_get_library_sort_by_percent_completed_nulls_last_ascending_and_descendi
     desc = LibraryPageResponse.model_validate(
         client.get(
             _path(client, library_routes.get_library),
-            params={SORT_PARAM: SORT_BY_PERCENT_COMPLETED, SORT_DIR_PARAM: SORT_DESC},
+            params={SORT_PARAM: LibrarySortField.PERCENT_COMPLETED, SORT_DIR_PARAM: SortDirection.DESC},
             headers=_bearer(TOKEN_A),
         ).json()
     )
@@ -1265,13 +1242,6 @@ def test_get_library_percent_completed_blank_when_harvest_trophies_disabled():
 
 
 def test_get_library_never_calls_psn_to_resolve_completion():
-    """Rendering the library must not depend on PSN being reachable.
-
-    Every game here has a stored percentage, and the caller is linked with harvesting enabled -- yet no
-    trophy client is built. Before ``0015_library_entries_trophy_progress.sql`` this path fuzzy-matched
-    the page's titles against a live ``trophy_titles()`` fetch on every request, so a stale token or a
-    cold Redis silently blanked the column.
-    """
     progressed_title, untouched_title = new_game_title(), new_game_title()
     stored_percent = new_percent_completed()
     games = [

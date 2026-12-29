@@ -1,120 +1,104 @@
-"""``POST /library/refresh`` publishes to the ``curator-library-refresh`` Service Bus queue and returns
-immediately; the actual ingest -> canonicalize -> persist -> enrich-delta pipeline runs out of process,
-since it can involve many uncached RAWG/OpenCritic/PSN calls bound by those services' own rate limits.
-``GET /library/refresh/{run_id}`` polls the resulting :class:`~curator.jobs.repository.JobRun`'s status.
-
-``POST``/``DELETE /library/manual`` add and remove a game PSN has no entitlement for.
-``GET /library/manual/candidates`` answers what a caller can still add by hand for one name -- the shared
-catalog minus what they already hold, and the PlayStation Store when that is warranted -- so no client has
-to decide when a Store search is worth the caller's own PSN credentials.
-``GET /library/manual/search`` is the bare Store lookup that produces a ``store_hit``.
-``POST /library/manual`` also admits a searched title to the shared catalog when it names one, which is
-the only path in this repo that creates a ``games`` row outside ``POST /catalog/backfill``.
-"""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Annotated, Any, Final, Literal
+from enum import StrEnum
+from http import HTTPStatus
+from typing import Annotated, Any, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, model_validator
 
 from curator.audit.recorded import recorded, request_recorder
 from curator.audit.repository import ACTION_LIBRARY_REFRESH_REQUESTED, ACTION_STORE_SEARCH
-from curator.catalog.repository import CatalogRepository, GameSummary
+from curator.catalog.repository import CatalogRepository
 from curator.catalog_routes import GameSummaryResponse, to_game_summary_response
 from curator.deps import PREFERENCE_NOT_LINKED_DETAIL, PSN_AUTH_FAILED_DETAIL, require_bearer
 from curator.jobs.queue_publisher import QueuePublisher
 from curator.jobs.repository import JOB_KIND_LIBRARY_REFRESH, JobRunsRepository
 from curator.jobs.staleness import abandoned_run_reason
 from curator.library.repository import (
-    HIDDEN_EXCLUDE,
     LIBRARY_SOURCE_PSN,
-    TROPHY_NOT_ATTEMPTED,
     HiddenFilter,
     LibraryRepository,
     LibrarySortField,
     TrophyMatch,
 )
 from curator.openapi_responses import (
-    BAD_REQUEST_RESPONSE,
+    BAD_REQUEST_OR_NOT_FOUND_OR_CONFLICT_RESPONSES,
     BEARER_ERROR_RESPONSES,
-    CONFLICT_RESPONSE,
-    NOT_FOUND_RESPONSE,
-    SERVICE_UNAVAILABLE_RESPONSE,
-    UNAUTHORIZED_RESPONSE,
+    NOT_FOUND_RESPONSES,
 )
 from curator.persistence.repository import Repository
 from curator.psn.errors import PsnAuthError
 from curator.psn.models import GameSearchResult
 from curator.psn.social_client import (
-    FULL_GAMES_DOMAIN,
     GameSearchDomain,
     SocialClient,
     SocialClientFactory,
 )
 from curator.psn.title_platform import (
-    PS4,
-    PS5,
     ConsolePlatform,
     console_platform,
     platform_for_title_id,
     platform_vocabulary_message,
 )
-from curator.query_params import HIDDEN_PARAM, SORT_ASC, SORT_DIR_PARAM, SortDirection
+from curator.query_params import HIDDEN_PARAM, LIMIT_PARAM, NO_OFFSET, SEARCH_PARAM, SORT_DIR_PARAM, SortDirection
 from curator.token_validation import TokenClaims
 
-router = APIRouter(prefix="/library", tags=["library"])
+LIBRARY_TAG: Final = "library"
+LIBRARY_PATH: Final = "/library"
+GENRES_PATH: Final = LIBRARY_PATH + "/genres"
+HIDDEN_PATH: Final = LIBRARY_PATH + "/{game_id}/hidden"
+MANUAL_PATH: Final = LIBRARY_PATH + "/manual"
+MANUAL_CANDIDATES_PATH: Final = MANUAL_PATH + "/candidates"
+MANUAL_SEARCH_PATH: Final = MANUAL_PATH + "/search"
+MANUAL_GAME_PATH: Final = MANUAL_PATH + "/{game_id}"
+REFRESH_PATH: Final = LIBRARY_PATH + "/refresh"
+REFRESH_RUN_PATH: Final = REFRESH_PATH + "/{run_id}"
 
-StoreUnavailableReason = Literal["no_psn_link", "psn_auth_failed"]
-"""Why a Store search a caller asked for could not be run, as ``GET /library/manual/candidates`` reports it."""
+router = APIRouter(tags=[LIBRARY_TAG])
 
-STORE_UNAVAILABLE_NO_PSN_LINK: Final[StoreUnavailableReason] = "no_psn_link"
-STORE_UNAVAILABLE_PSN_AUTH_FAILED: Final[StoreUnavailableReason] = "psn_auth_failed"
 
-SEARCH_TERM_PARAM: Final = "q"
+class StoreUnavailableReason(StrEnum):
+    NO_PSN_LINK = "no_psn_link"
+    PSN_AUTH_FAILED = "psn_auth_failed"
+
+
+class TrophyProgressState(StrEnum):
+    OFF = "off"
+    PENDING = "pending"
+    ON = "on"
+
+
+class TrophyProgressReason(StrEnum):
+    NO_LINK = "no_link"
+    HARVEST_OFF = "harvest_off"
+    NEVER_REFRESHED = "never_refreshed"
+
+
 INCLUDE_STORE_PARAM: Final = "includeStore"
 SEARCH_DOMAIN_PARAM: Final = "domain"
-SEARCH_LIMIT_PARAM: Final = "limit"
 
-_NOT_IN_THE_STORE_DETAIL = "That title is not in the PlayStation Store results for this search."
-_ALREADY_OWNED_DETAIL = "That game is already in your library from PlayStation Network."
-
+DEFAULT_CANDIDATES_LIMIT: Final = 10
+DEFAULT_STORE_SEARCH_LIMIT: Final = 20
 MAX_STORE_SEARCH_LIMIT: Final = 50
-"""The most Store hits either read route will return, and so the most a re-search must look through.
-
-Accepting a hit re-runs the caller's search server-side and finds their chosen id in the result, so this
-bound has to be the same on every route that shows one: a hit ``GET /library/manual/candidates`` or
-``GET /library/manual/search`` was willing to show and the accept route was unwilling to look far enough
-to find would be addable-looking and unaddable.
-:data:`~curator.psn.social_client.MAX_GAME_SEARCH_PAGES` has to be large enough to reach it.
-"""
-
-
-TrophyProgressState = Literal["off", "pending", "on"]
-TrophyProgressReason = Literal["no_link", "harvest_off", "never_refreshed"]
-
-TROPHY_PROGRESS_OFF: Final[TrophyProgressState] = "off"
-TROPHY_PROGRESS_PENDING: Final[TrophyProgressState] = "pending"
-TROPHY_PROGRESS_ON: Final[TrophyProgressState] = "on"
-TROPHY_PROGRESS_NO_LINK: Final[TrophyProgressReason] = "no_link"
-TROPHY_PROGRESS_HARVEST_OFF: Final[TrophyProgressReason] = "harvest_off"
-TROPHY_PROGRESS_NEVER_REFRESHED: Final[TrophyProgressReason] = "never_refreshed"
+DEFAULT_LIBRARY_LIMIT: Final = 20
+MAX_LIBRARY_LIMIT: Final = 100
 
 LIBRARY_REFRESH_RUN_NOUN: Final = "refresh"
+AFTER_FIELD_VALIDATION: Final = "after"
+
+ONE_GAME_REFERENCE_MESSAGE: Final = "Name the game with exactly one of 'game_id' or 'store_hit'."
+UNKNOWN_GAME_DETAIL: Final = "Unknown game."
+NOT_IN_THE_STORE_DETAIL: Final = "That title is not in the PlayStation Store results for this search."
+ALREADY_OWNED_DETAIL: Final = "That game is already in your library from PlayStation Network."
+NO_MANUAL_ENTRY_DETAIL: Final = "No manually-added entry for that game."
+NOT_IN_LIBRARY_DETAIL: Final = "That game is not in your library."
+REFRESH_QUEUE_MISSING_DETAIL: Final = "Library refresh queue is not configured."
+REFRESH_RUN_NOT_FOUND_DETAIL: Final = "Library refresh run not found."
 
 
 class LibraryGameResponse(BaseModel):
-    """One entry in the ``GET /library`` response.
-
-    :param platforms: Every PlayStation platform this owner holds the game on, newest first. Empty when
-        no platform could be established -- a manually-added entry whose caller named none and whose
-        catalog row carries no npTitleId to derive one from.
-    :param trophy_match: ``matched`` when the entry resolved to a PSN trophy title, ``unmatched`` when a
-        refresh tried and found no confident match, ``not_attempted`` when no refresh has tried.
-    """
-
     game_id: str
     title: str
     genre: str | None
@@ -130,29 +114,15 @@ class LibraryGameResponse(BaseModel):
     source: str = LIBRARY_SOURCE_PSN
     cover_image_url: str | None
     platforms: list[str] = []
-    trophy_match: TrophyMatch = TROPHY_NOT_ATTEMPTED
+    trophy_match: TrophyMatch = TrophyMatch.NOT_ATTEMPTED
 
 
 class TrophyProgressResponse(BaseModel):
-    """Why the ``percent_completed`` column can be blank for the caller.
-
-    :param state: ``off`` when nothing will ever fill it (no PSN link, or ``harvest_trophies`` off),
-        ``pending`` when the preference is on but no refresh has fetched progress yet, ``on`` otherwise.
-    :param reason: The specific cause behind ``off`` or ``pending``; ``None`` when ``on``.
-    """
-
     state: TrophyProgressState
     reason: TrophyProgressReason | None
 
 
 class LibraryPageResponse(BaseModel):
-    """The ``GET /library`` response body: one page of the caller's library plus the total count of
-    every row matching the current search/filter, independent of ``limit``/``offset``.
-
-    :param hidden_count: How many of the caller's games are hidden, whichever ``hidden`` view was asked
-        for, so the page can offer the hidden view without a second request.
-    """
-
     games: list[LibraryGameResponse]
     total: int
     trophy_progress: TrophyProgressResponse
@@ -160,20 +130,14 @@ class LibraryPageResponse(BaseModel):
 
 
 class LibraryGenresResponse(BaseModel):
-    """The ``GET /library/genres`` response body."""
-
     genres: list[str]
 
 
 class LibraryRefreshResponse(BaseModel):
-    """The ``POST /library/refresh`` response body."""
-
     run_id: str
 
 
 class LibraryRefreshStatusResponse(BaseModel):
-    """The ``GET /library/refresh/{run_id}`` response body."""
-
     run_id: str
     status: str
     error: str | None
@@ -181,39 +145,11 @@ class LibraryRefreshStatusResponse(BaseModel):
 
 
 class ManualStoreHitRequest(BaseModel):
-    """A hit from ``GET /library/manual/search``, named the way that route reported it.
-
-    The search term comes back with the id because admitting a title re-runs the search server-side and
-    matches this id against PSN's own answer. Nothing the client says about the game -- its name, art or
-    platforms -- is written to the shared catalog; only the id is honoured, and every stored field is read
-    from PSN's response. A body that could name its own ``canonical_title`` would let any linked caller
-    write arbitrary rows into a catalog every other user browses.
-
-    :param query: The exact ``q`` that produced the hit.
-    :param id: The hit's ``id``, which for the full-games domain is a PSN concept id.
-    """
-
     query: str = Field(min_length=1)
     id: str = Field(min_length=1)
 
 
 class ManualGameRequest(BaseModel):
-    """Body for ``POST /library/manual`` -- a game the user owns with no PSN entitlement.
-
-    Names the game either way round: ``game_id`` for a title already in the catalog, or ``store_hit`` for
-    one only the PlayStation Store knows about, which is admitted to the catalog as part of the add.
-    Exactly one of the two.
-
-    :param platforms: Every platform the user owns this copy on, from
-        :data:`~curator.psn.title_platform.CONSOLE_PLATFORM_IDS`. Omit it to have the platform derived --
-        from PSN's own ``platforms`` array for a ``store_hit``, or from the catalog's stored npTitleId
-        prefix for a ``game_id``.
-    :param native_ps5: Deprecated spelling of ``platforms: ["PS5"]``, unioned into ``platforms``. Still
-        accepted, though no Librarian call sends it; a boolean pair cannot name PS3, Vita or PSP, which is
-        why ``platforms`` exists.
-    :param ps4_eligible: Deprecated spelling of ``platforms: ["PS4"]``.
-    """
-
     game_id: str | None = None
     store_hit: ManualStoreHitRequest | None = None
     platforms: list[str] = []
@@ -221,10 +157,10 @@ class ManualGameRequest(BaseModel):
     ps4_eligible: bool = False
     owned_edition: str | None = None
 
-    @model_validator(mode="after")
+    @model_validator(mode=AFTER_FIELD_VALIDATION)
     def _exactly_one_game_reference(self) -> ManualGameRequest:
         if (self.game_id is None) == (self.store_hit is None):
-            raise ValueError("Name the game with exactly one of 'game_id' or 'store_hit'.")
+            raise ValueError(ONE_GAME_REFERENCE_MESSAGE)
         return self
 
 
@@ -234,11 +170,14 @@ def _requested_platforms(body: ManualGameRequest) -> list[ConsolePlatform]:
         try:
             platform = console_platform(value)
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=platform_vocabulary_message()) from exc
+            raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=platform_vocabulary_message()) from exc
         if platform not in resolved:
             resolved.append(platform)
 
-    legacy_pair: tuple[tuple[ConsolePlatform, bool], ...] = ((PS5, body.native_ps5), (PS4, body.ps4_eligible))
+    legacy_pair: tuple[tuple[ConsolePlatform, bool], ...] = (
+        (ConsolePlatform.PS5, body.native_ps5),
+        (ConsolePlatform.PS4, body.ps4_eligible),
+    )
     for platform, requested in legacy_pair:
         if requested and platform not in resolved:
             resolved.append(platform)
@@ -246,18 +185,6 @@ def _requested_platforms(body: ManualGameRequest) -> list[ConsolePlatform]:
 
 
 class StoreSearchResultResponse(BaseModel):
-    """One PS Store hit in the ``GET /library/manual/search`` response.
-
-    :param kind: ``"Concept"`` or ``"Product"``, which says which id space ``id`` belongs to -- see
-        :class:`~curator.psn.models.GameSearchResult`.
-    :param game_id: The catalog game this hit already resolves to, or ``None``. Only the populated case
-        carries information: see
-        :meth:`~curator.catalog.repository.CatalogRepository.game_ids_for_store_ids` on why ``None`` is
-        not evidence the catalog has never seen the title.
-    :param classification: PSN's own display classification (``"Full Game"``, ``"Add-On"``, ...), verbatim.
-        ``None`` where PSN published none, which is not the same as "not a full game".
-    """
-
     id: str | None
     kind: str | None
     game_id: str | None
@@ -272,30 +199,11 @@ class StoreSearchResultResponse(BaseModel):
 
 
 class StoreSearchResponse(BaseModel):
-    """The ``GET /library/manual/search`` response body."""
-
     domain: str
     results: list[StoreSearchResultResponse]
 
 
 class ManualCandidatesResponse(BaseModel):
-    """What the caller can still add by hand for one search term, and where each answer came from.
-
-    The whole point of this shape is that the decisions live here rather than in a client. "Should the
-    Store be consulted?", "does an empty list mean nothing matched or that you own it all?" and "why is
-    there no Store answer?" are domain questions, and a browser answering them by combining two endpoints
-    was how Librarian ended up never reaching the Store for a term the catalog partly matched.
-
-    :param catalog: Catalogued games the caller does **not** already hold, newest search first.
-    :param store: PlayStation Store candidates, empty unless ``store_consulted``.
-    :param already_owned: Catalogued matches dropped because the caller holds them. Separates "nothing
-        matches that name" from "you already have every one".
-    :param store_consulted: Whether a Store search was actually spent on this request. It costs the
-        caller's own PSN credentials, so it never happens implicitly on a term the catalog could answer.
-    :param store_unavailable: Why the Store could not be consulted when it otherwise would have been --
-        ``"no_psn_link"`` or ``"psn_auth_failed"``. ``None`` when the question did not arise.
-    """
-
     catalog: list[GameSummaryResponse] = []
     store: list[StoreSearchResultResponse] = []
     already_owned: int = 0
@@ -303,15 +211,13 @@ class ManualCandidatesResponse(BaseModel):
     store_unavailable: StoreUnavailableReason | None = None
 
 
-@router.get(
-    "/manual/candidates", responses={**BEARER_ERROR_RESPONSES, 401: UNAUTHORIZED_RESPONSE, 404: NOT_FOUND_RESPONSE}
-)
+@router.get(MANUAL_CANDIDATES_PATH, responses=NOT_FOUND_RESPONSES)
 async def manual_add_candidates(
     request: Request,
     claims: Annotated[TokenClaims, Depends(require_bearer)],
-    q: Annotated[str, Query(min_length=1, alias=SEARCH_TERM_PARAM)],
+    q: Annotated[str, Query(min_length=1, alias=SEARCH_PARAM)],
     include_store: Annotated[bool, Query(alias=INCLUDE_STORE_PARAM)] = False,
-    limit: Annotated[int, Query(ge=1, le=MAX_STORE_SEARCH_LIMIT, alias=SEARCH_LIMIT_PARAM)] = 10,
+    limit: Annotated[int, Query(ge=1, le=MAX_STORE_SEARCH_LIMIT, alias=LIMIT_PARAM)] = DEFAULT_CANDIDATES_LIMIT,
 ) -> ManualCandidatesResponse:
     """Answer "what can I still add by hand for this name?" in one call.
 
@@ -335,18 +241,18 @@ async def manual_add_candidates(
     """
     catalog_repository: CatalogRepository = request.app.state.catalog_repository
     page = await catalog_repository.list_games(search=q, exclude_owned_by=claims.sub, limit=limit)
-    catalog = [_to_game_summary(game) for game in page.games]
+    catalog = [to_game_summary_response(game) for game in page.games]
 
     catalog_answered = bool(catalog) or page.excluded_owned > 0
     if catalog_answered and not include_store:
         return ManualCandidatesResponse(catalog=catalog, already_owned=page.excluded_owned)
 
     try:
-        hits = await _search_the_store(request, claims.sub, q, domain=FULL_GAMES_DOMAIN, limit=limit)
+        hits = await _search_the_store(request, claims.sub, q, domain=GameSearchDomain.FULL_GAMES, limit=limit)
     except HTTPException as exc:
-        unavailable: StoreUnavailableReason = STORE_UNAVAILABLE_PSN_AUTH_FAILED
-        if exc.status_code == 404:
-            unavailable = STORE_UNAVAILABLE_NO_PSN_LINK
+        unavailable: StoreUnavailableReason = StoreUnavailableReason.PSN_AUTH_FAILED
+        if exc.status_code == HTTPStatus.NOT_FOUND:
+            unavailable = StoreUnavailableReason.NO_PSN_LINK
         return ManualCandidatesResponse(
             catalog=catalog, already_owned=page.excluded_owned, store_unavailable=unavailable
         )
@@ -360,13 +266,13 @@ async def manual_add_candidates(
     )
 
 
-@router.get("/manual/search", responses={**BEARER_ERROR_RESPONSES, 401: UNAUTHORIZED_RESPONSE, 404: NOT_FOUND_RESPONSE})
+@router.get(MANUAL_SEARCH_PATH, responses=NOT_FOUND_RESPONSES)
 async def search_store_for_manual_add(
     request: Request,
     claims: Annotated[TokenClaims, Depends(require_bearer)],
-    q: Annotated[str, Query(min_length=1, alias=SEARCH_TERM_PARAM)],
-    domain: Annotated[GameSearchDomain, Query(alias=SEARCH_DOMAIN_PARAM)] = FULL_GAMES_DOMAIN,
-    limit: Annotated[int, Query(ge=1, le=MAX_STORE_SEARCH_LIMIT, alias=SEARCH_LIMIT_PARAM)] = 20,
+    q: Annotated[str, Query(min_length=1, alias=SEARCH_PARAM)],
+    domain: Annotated[GameSearchDomain, Query(alias=SEARCH_DOMAIN_PARAM)] = GameSearchDomain.FULL_GAMES,
+    limit: Annotated[int, Query(ge=1, le=MAX_STORE_SEARCH_LIMIT, alias=LIMIT_PARAM)] = DEFAULT_STORE_SEARCH_LIMIT,
 ) -> StoreSearchResponse:
     """Search the PlayStation Store by name, so a manual add can be checked against a real store entry.
 
@@ -396,7 +302,6 @@ async def search_store_for_manual_add(
 
 
 def _to_store_result(result: GameSearchResult, game_ids: dict[str, str]) -> StoreSearchResultResponse:
-    """Project one PSN search hit, resolving the catalog game it already maps to when there is one."""
     return StoreSearchResultResponse(
         id=result.id,
         kind=result.kind,
@@ -412,42 +317,23 @@ def _to_store_result(result: GameSearchResult, game_ids: dict[str, str]) -> Stor
     )
 
 
-def _to_game_summary(game: GameSummary) -> GameSummaryResponse:
-    """Project one catalogued game into the same shape ``GET /catalog/games`` returns."""
-    return to_game_summary_response(game)
-
-
 async def _search_the_store(
     request: Request, sub: str, query: str, *, domain: GameSearchDomain, limit: int
 ) -> list[GameSearchResult]:
-    """Run one PSN store search on a caller's behalf, translating both failure modes into HTTP statuses.
-
-    :raises fastapi.HTTPException: 404, if the caller has no PSN link; 401, if PSN rejects the stored token.
-    """
     social_client_factory: SocialClientFactory = request.app.state.social_client_factory
     async with recorded(request_recorder(request), sub, ACTION_STORE_SEARCH, str(domain)):
         try:
             client: SocialClient = await social_client_factory(sub)
         except RuntimeError as exc:
-            raise HTTPException(status_code=404, detail=PREFERENCE_NOT_LINKED_DETAIL) from exc
+            raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=PREFERENCE_NOT_LINKED_DETAIL) from exc
 
         try:
             return await client.universal_search_games(query, domain=domain, limit=limit)
         except PsnAuthError as exc:
-            raise HTTPException(status_code=401, detail=PSN_AUTH_FAILED_DETAIL) from exc
+            raise HTTPException(status_code=HTTPStatus.UNAUTHORIZED, detail=PSN_AUTH_FAILED_DETAIL) from exc
 
 
-@router.post(
-    "/manual",
-    status_code=204,
-    responses={
-        **BEARER_ERROR_RESPONSES,
-        400: BAD_REQUEST_RESPONSE,
-        401: UNAUTHORIZED_RESPONSE,
-        404: NOT_FOUND_RESPONSE,
-        409: CONFLICT_RESPONSE,
-    },
-)
+@router.post(MANUAL_PATH, status_code=HTTPStatus.NO_CONTENT, responses=BAD_REQUEST_OR_NOT_FOUND_OR_CONFLICT_RESPONSES)
 async def add_manual_game(
     request: Request, body: ManualGameRequest, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> Response:
@@ -461,8 +347,8 @@ async def add_manual_game(
 
     A ``store_hit`` body admits the title to the shared catalog first, so a game the PlayStation Store
     plainly carries stops being unaddable merely because no user's library has ever ingested it. The
-    search is re-run here rather than trusting the client's copy of the hit -- see
-    :class:`ManualStoreHitRequest` -- and the platforms come from PSN's own ``platforms`` array unless the
+    search is re-run here with the hit's own ``query`` and matched on its ``id``, so nothing the client says
+    about the game reaches the catalog. The platforms come from PSN's own ``platforms`` array unless the
     caller named some, so a PS3, Vita or PSP disc reaches the right platform with no prefix table on the
     client. A ``game_id`` body keeps deriving its platform from the catalog's stored npTitleId prefix
     (:func:`~curator.psn.title_platform.platform_for_title_id`); an unknown or non-game prefix leaves the
@@ -485,7 +371,7 @@ async def add_manual_game(
         assert body.game_id is not None
         game_id = body.game_id
         if not await catalog_repository.game_exists(game_id):
-            raise HTTPException(status_code=404, detail="Unknown game.")
+            raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=UNKNOWN_GAME_DETAIL)
         platforms = _requested_platforms(body)
         if not platforms:
             derived = platform_for_title_id(await catalog_repository.title_id_for_game(game_id))
@@ -495,40 +381,20 @@ async def add_manual_game(
         claims.sub, game_id, platforms=platforms, owned_edition=body.owned_edition
     )
     if not written:
-        raise HTTPException(status_code=409, detail=_ALREADY_OWNED_DETAIL)
-    return Response(status_code=204)
+        raise HTTPException(status_code=HTTPStatus.CONFLICT, detail=ALREADY_OWNED_DETAIL)
+    return Response(status_code=HTTPStatus.NO_CONTENT)
 
 
 async def _admit_store_hit(
     request: Request, sub: str, store_hit: ManualStoreHitRequest
 ) -> tuple[str, list[ConsolePlatform]]:
-    """Re-run a caller's store search, find the hit they chose, and admit it to the shared catalog.
-
-    Searches the full-games domain only. A manual library entry records a game the user owns, and the
-    add-ons domain answers with downloadable content, so the domain restriction is what keeps a cash-card
-    SKU from becoming a catalog game -- it needs no separate rejection branch.
-
-    A hit that already resolves to a catalog game through any of the three store id spaces takes that
-    game and gains the ``game_concepts`` link, rather than being admitted again by name: a hit resolved
-    only through a product id or a walked ``store_product_id`` can carry a store name that normalizes
-    differently from the stored title, and admitting by name would fork the catalog.
-
-    PSN's platform strings are filtered against
-    :data:`~curator.psn.title_platform.CONSOLE_PLATFORM_IDS` rather than trusted wholesale: an
-    unrecognised one is dropped, because a platform PSN has started publishing and the ``platforms``
-    reference table does not yet carry is a vocabulary gap to notice, not a reason to reject a title the
-    user genuinely owns.
-
-    :raises fastapi.HTTPException: 404, if nothing PSN returned for ``store_hit.query`` carries
-        ``store_hit.id``, or if the caller has no PSN link; 401, if PSN rejects the stored token.
-    """
     catalog_repository: CatalogRepository = request.app.state.catalog_repository
     results = await _search_the_store(
-        request, sub, store_hit.query, domain=FULL_GAMES_DOMAIN, limit=MAX_STORE_SEARCH_LIMIT
+        request, sub, store_hit.query, domain=GameSearchDomain.FULL_GAMES, limit=MAX_STORE_SEARCH_LIMIT
     )
     hit = next((result for result in results if result.id == store_hit.id), None)
     if hit is None or not hit.name or not hit.name.strip():
-        raise HTTPException(status_code=404, detail=_NOT_IN_THE_STORE_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=NOT_IN_THE_STORE_DETAIL)
 
     store_ids = [store_hit.id] + ([hit.default_product_id] if hit.default_product_id else [])
     resolved = await catalog_repository.game_ids_for_store_ids(store_ids)
@@ -560,7 +426,7 @@ async def _admit_store_hit(
     return game_id, platforms
 
 
-@router.delete("/manual/{game_id}", status_code=204, responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.delete(MANUAL_GAME_PATH, status_code=HTTPStatus.NO_CONTENT, responses=NOT_FOUND_RESPONSES)
 async def remove_manual_game(
     request: Request, game_id: str, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> Response:
@@ -570,11 +436,11 @@ async def remove_manual_game(
     """
     library_repository: LibraryRepository = request.app.state.library_repository
     if not await library_repository.delete_manual_entry(claims.sub, game_id):
-        raise HTTPException(status_code=404, detail="No manually-added entry for that game.")
-    return Response(status_code=204)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=NO_MANUAL_ENTRY_DETAIL)
+    return Response(status_code=HTTPStatus.NO_CONTENT)
 
 
-@router.get("/genres", responses={**BEARER_ERROR_RESPONSES})
+@router.get(GENRES_PATH, responses=BEARER_ERROR_RESPONSES)
 async def get_library_genres(
     request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> LibraryGenresResponse:
@@ -585,17 +451,17 @@ async def get_library_genres(
     return LibraryGenresResponse(genres=genres)
 
 
-@router.get("", responses={**BEARER_ERROR_RESPONSES})
+@router.get(LIBRARY_PATH, responses=BEARER_ERROR_RESPONSES)
 async def get_library(
     request: Request,
     claims: Annotated[TokenClaims, Depends(require_bearer)],
     q: Annotated[str | None, Query()] = None,
     genre: Annotated[str | None, Query()] = None,
-    sort: Annotated[LibrarySortField, Query()] = "title",
-    sort_dir: Annotated[SortDirection, Query(alias=SORT_DIR_PARAM)] = SORT_ASC,
-    limit: Annotated[int, Query(ge=1, le=100)] = 20,
-    offset: Annotated[int, Query(ge=0)] = 0,
-    hidden: Annotated[HiddenFilter, Query(alias=HIDDEN_PARAM)] = HIDDEN_EXCLUDE,
+    sort: Annotated[LibrarySortField, Query()] = LibrarySortField.TITLE,
+    sort_dir: Annotated[SortDirection, Query(alias=SORT_DIR_PARAM)] = SortDirection.ASC,
+    limit: Annotated[int, Query(ge=1, le=MAX_LIBRARY_LIMIT)] = DEFAULT_LIBRARY_LIMIT,
+    offset: Annotated[int, Query(ge=NO_OFFSET)] = NO_OFFSET,
+    hidden: Annotated[HiddenFilter, Query(alias=HIDDEN_PARAM)] = HiddenFilter.EXCLUDE,
 ) -> LibraryPageResponse:
     """Return one page of the caller's own library, with per-provider (RAWG/OpenCritic) ratings,
     the resolved genre, and PSN's own catalog rating/product id per game.
@@ -632,7 +498,7 @@ async def get_library(
                 opencritic_enriched=game.opencritic_enriched,
                 psn_enriched=game.psn_enriched,
                 is_active=game.is_active,
-                percent_completed=game.percent_completed if trophy_progress.state == TROPHY_PROGRESS_ON else None,
+                percent_completed=game.percent_completed if trophy_progress.state == TrophyProgressState.ON else None,
                 source=game.source,
                 cover_image_url=game.cover_image_url,
                 platforms=list(game.platforms),
@@ -651,15 +517,15 @@ async def _trophy_progress(request: Request, sub: str) -> TrophyProgressResponse
     library_repository: LibraryRepository = request.app.state.library_repository
     link = await repository.get_link(sub)
     if link is None:
-        return TrophyProgressResponse(state=TROPHY_PROGRESS_OFF, reason=TROPHY_PROGRESS_NO_LINK)
+        return TrophyProgressResponse(state=TrophyProgressState.OFF, reason=TrophyProgressReason.NO_LINK)
     if link.harvest_trophies is not True:
-        return TrophyProgressResponse(state=TROPHY_PROGRESS_OFF, reason=TROPHY_PROGRESS_HARVEST_OFF)
+        return TrophyProgressResponse(state=TrophyProgressState.OFF, reason=TrophyProgressReason.HARVEST_OFF)
     if not await library_repository.has_trophy_progress(sub):
-        return TrophyProgressResponse(state=TROPHY_PROGRESS_PENDING, reason=TROPHY_PROGRESS_NEVER_REFRESHED)
-    return TrophyProgressResponse(state=TROPHY_PROGRESS_ON, reason=None)
+        return TrophyProgressResponse(state=TrophyProgressState.PENDING, reason=TrophyProgressReason.NEVER_REFRESHED)
+    return TrophyProgressResponse(state=TrophyProgressState.ON, reason=None)
 
 
-@router.put("/{game_id}/hidden", status_code=204, responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.put(HIDDEN_PATH, status_code=HTTPStatus.NO_CONTENT, responses=NOT_FOUND_RESPONSES)
 async def hide_game(
     request: Request, game_id: str, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> Response:
@@ -673,21 +539,21 @@ async def hide_game(
     """
     library_repository: LibraryRepository = request.app.state.library_repository
     if not await library_repository.hide_entry(claims.sub, game_id):
-        raise HTTPException(status_code=404, detail="That game is not in your library.")
-    return Response(status_code=204)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=NOT_IN_LIBRARY_DETAIL)
+    return Response(status_code=HTTPStatus.NO_CONTENT)
 
 
-@router.delete("/{game_id}/hidden", status_code=204, responses={**BEARER_ERROR_RESPONSES})
+@router.delete(HIDDEN_PATH, status_code=HTTPStatus.NO_CONTENT, responses=BEARER_ERROR_RESPONSES)
 async def unhide_game(
     request: Request, game_id: str, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> Response:
     """Unhide a game. Idempotent: always 204, even when it was not hidden."""
     library_repository: LibraryRepository = request.app.state.library_repository
     await library_repository.unhide_entry(claims.sub, game_id)
-    return Response(status_code=204)
+    return Response(status_code=HTTPStatus.NO_CONTENT)
 
 
-@router.post("/refresh", status_code=202, responses={**BEARER_ERROR_RESPONSES, 503: SERVICE_UNAVAILABLE_RESPONSE})
+@router.post(REFRESH_PATH, status_code=HTTPStatus.ACCEPTED, responses=BEARER_ERROR_RESPONSES)
 async def refresh_library(
     request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> LibraryRefreshResponse:
@@ -708,7 +574,7 @@ async def refresh_library(
 
     queue_publisher: QueuePublisher | None = request.app.state.queue_publisher
     if queue_publisher is None:
-        raise HTTPException(status_code=503, detail="Library refresh queue is not configured.")
+        raise HTTPException(status_code=HTTPStatus.SERVICE_UNAVAILABLE, detail=REFRESH_QUEUE_MISSING_DETAIL)
 
     async with recorded(request_recorder(request), claims.sub, ACTION_LIBRARY_REFRESH_REQUESTED) as entry:
         run_id = await queue_publisher.publish_library_refresh(claims.sub)
@@ -716,7 +582,7 @@ async def refresh_library(
     return LibraryRefreshResponse(run_id=run_id)
 
 
-@router.get("/refresh/{run_id}", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.get(REFRESH_RUN_PATH, responses=NOT_FOUND_RESPONSES)
 async def get_library_refresh_status(
     request: Request, run_id: str, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> LibraryRefreshStatusResponse:
@@ -728,7 +594,7 @@ async def get_library_refresh_status(
     job_runs_repository: JobRunsRepository = request.app.state.job_runs_repository
     run = await job_runs_repository.get(run_id)
     if run is None or run.kind != JOB_KIND_LIBRARY_REFRESH or run.identity_sub != claims.sub:
-        raise HTTPException(status_code=404, detail="Library refresh run not found.")
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=REFRESH_RUN_NOT_FOUND_DETAIL)
 
     return LibraryRefreshStatusResponse(
         run_id=run.run_id, status=run.status, error=run.error, result_summary=run.result_summary

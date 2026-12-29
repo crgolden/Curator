@@ -1,10 +1,25 @@
-"""Tests for EnrichmentKeysRepository, using the same hand-written fake pool/connection/cursor pattern as
-test_repository.py (no real database, no unittest.mock)."""
-
 from __future__ import annotations
 
-from curator.persistence.enrichment_keys_repository import EnrichmentKeysRepository
-from test_values import new_identity_sub, new_opaque_token, new_utc_instant
+from dataclasses import astuple
+
+import pytest
+
+from curator.persistence.enrichment_keys_repository import (
+    CLEARS_OPENCRITIC_REJECTION,
+    CLEARS_RAWG_REJECTION,
+    DELETE_OPENCRITIC_KEY_SQL,
+    DELETE_RAWG_KEY_SQL,
+    GET_KEY_MATERIAL_SQL,
+    GET_KEY_STATUS_SQL,
+    MARK_OPENCRITIC_KEY_REJECTED_SQL,
+    MARK_RAWG_KEY_REJECTED_SQL,
+    NOTHING_CONFIGURED,
+    UPSERT_OPENCRITIC_KEY_SQL,
+    UPSERT_RAWG_KEY_SQL,
+    EnrichmentKeysRepository,
+    EnrichmentKeyStatus,
+)
+from curator.testing.generated import new_identity_sub, new_opaque_token, new_utc_instant
 
 
 class FakeCursor:
@@ -54,161 +69,104 @@ def _encrypted_key() -> bytes:
     return new_opaque_token().encode()
 
 
-async def test_get_status_returns_both_false_when_no_row():
-    pool = FakePool(fetchone_result=None)
-    repo = EnrichmentKeysRepository(pool)
+async def test_get_status_reports_nothing_configured_when_no_row():
+    repo = EnrichmentKeysRepository(FakePool(fetchone_result=None))
 
-    status = await repo.get_status(new_identity_sub())
+    assert await repo.get_status(new_identity_sub()) == NOTHING_CONFIGURED
 
-    assert status.rawg_configured is False
-    assert status.opencritic_configured is False
-    assert status.rawg_added_at is None
-    assert status.opencritic_added_at is None
-    assert status.rawg_key_rejected_at is None
-    assert status.opencritic_key_rejected_at is None
+
+def test_the_status_of_a_user_with_no_row_holds_no_value():
+    assert not any(astuple(NOTHING_CONFIGURED))
 
 
 async def test_get_status_maps_row():
-    rawg_added = new_utc_instant()
-    oc_added = new_utc_instant()
-    row = (_encrypted_key(), _encrypted_key(), rawg_added, oc_added, None, None)
-    pool = FakePool(fetchone_result=row)
+    sub = new_identity_sub()
+    rawg_added, opencritic_added = new_utc_instant(), new_utc_instant()
+    pool = FakePool(fetchone_result=(_encrypted_key(), _encrypted_key(), rawg_added, opencritic_added, None, None))
     repo = EnrichmentKeysRepository(pool)
 
-    status = await repo.get_status(new_identity_sub())
-
-    assert status.rawg_configured is True
-    assert status.opencritic_configured is True
-    assert status.rawg_added_at == rawg_added
-    assert status.opencritic_added_at == oc_added
-    assert status.rawg_key_rejected_at is None
-    assert status.opencritic_key_rejected_at is None
+    assert await repo.get_status(sub) == EnrichmentKeyStatus(
+        rawg_configured=True,
+        opencritic_configured=True,
+        rawg_added_at=rawg_added,
+        opencritic_added_at=opencritic_added,
+    )
+    assert pool.connections[0].executed == [(GET_KEY_STATUS_SQL, (sub,))]
 
 
 async def test_get_status_treats_null_column_as_not_configured():
-    row = (None, _encrypted_key(), None, new_utc_instant(), None, None)
-    pool = FakePool(fetchone_result=row)
-    repo = EnrichmentKeysRepository(pool)
+    opencritic_added = new_utc_instant()
+    repo = EnrichmentKeysRepository(
+        FakePool(fetchone_result=(None, _encrypted_key(), None, opencritic_added, None, None))
+    )
 
-    status = await repo.get_status(new_identity_sub())
+    assert await repo.get_status(new_identity_sub()) == EnrichmentKeyStatus(
+        rawg_configured=False, opencritic_configured=True, rawg_added_at=None, opencritic_added_at=opencritic_added
+    )
 
-    assert status.rawg_configured is False
-    assert status.opencritic_configured is True
 
-
-async def test_get_status_maps_rejected_at_columns():
-    rejected = new_utc_instant()
-    row = (_encrypted_key(), None, new_utc_instant(), None, rejected, None)
-    pool = FakePool(fetchone_result=row)
-    repo = EnrichmentKeysRepository(pool)
+async def test_get_status_maps_each_rejection_to_its_own_provider():
+    added = new_utc_instant()
+    rawg_rejected, opencritic_rejected = new_utc_instant(), new_utc_instant()
+    repo = EnrichmentKeysRepository(
+        FakePool(fetchone_result=(_encrypted_key(), _encrypted_key(), added, added, rawg_rejected, opencritic_rejected))
+    )
 
     status = await repo.get_status(new_identity_sub())
 
     assert status.rawg_configured is True
-    assert status.rawg_key_rejected_at == rejected
-    assert status.opencritic_key_rejected_at is None
+    assert status.opencritic_configured is True
+    assert status.rawg_key_rejected_at == rawg_rejected
+    assert status.opencritic_key_rejected_at == opencritic_rejected
 
 
 async def test_get_decrypted_key_material_returns_none_none_when_no_row():
-    pool = FakePool(fetchone_result=None)
-    repo = EnrichmentKeysRepository(pool)
+    repo = EnrichmentKeysRepository(FakePool(fetchone_result=None))
 
     assert await repo.get_decrypted_key_material(new_identity_sub()) == (None, None)
 
 
 async def test_get_decrypted_key_material_returns_raw_bytes():
+    sub = new_identity_sub()
     rawg_key = _encrypted_key()
     pool = FakePool(fetchone_result=(rawg_key, None))
     repo = EnrichmentKeysRepository(pool)
 
-    assert await repo.get_decrypted_key_material(new_identity_sub()) == (rawg_key, None)
+    assert await repo.get_decrypted_key_material(sub) == (rawg_key, None)
+    assert pool.connections[0].executed == [(GET_KEY_MATERIAL_SQL, (sub,))]
 
 
-async def test_upsert_rawg_key_executes_upsert():
+@pytest.mark.parametrize(
+    ("upsert", "expected_sql", "clears_rejection"),
+    [
+        (EnrichmentKeysRepository.upsert_rawg_key, UPSERT_RAWG_KEY_SQL, CLEARS_RAWG_REJECTION),
+        (EnrichmentKeysRepository.upsert_opencritic_key, UPSERT_OPENCRITIC_KEY_SQL, CLEARS_OPENCRITIC_REJECTION),
+    ],
+)
+async def test_saving_a_key_clears_that_providers_rejection(upsert, expected_sql, clears_rejection):
     sub = new_identity_sub()
-    rawg_key = _encrypted_key()
+    key = _encrypted_key()
     pool = FakePool()
-    repo = EnrichmentKeysRepository(pool)
 
-    await repo.upsert_rawg_key(sub, rawg_key)
+    await upsert(EnrichmentKeysRepository(pool), sub, key)
 
-    conn = pool.connections[0]
-    sql, params = conn.executed[0]
-    assert "INSERT INTO user_enrichment_keys" in sql
-    assert "ON CONFLICT (identity_sub) DO UPDATE" in sql
-    assert "rawg_api_key_enc" in sql
-    assert "rawg_key_rejected_at = NULL" in sql
-    assert params == (sub, rawg_key)
+    assert clears_rejection in expected_sql
+    assert pool.connections[0].executed == [(expected_sql, (sub, key))]
 
 
-async def test_upsert_opencritic_key_executes_upsert():
-    sub = new_identity_sub()
-    opencritic_key = _encrypted_key()
-    pool = FakePool()
-    repo = EnrichmentKeysRepository(pool)
-
-    await repo.upsert_opencritic_key(sub, opencritic_key)
-
-    conn = pool.connections[0]
-    sql, params = conn.executed[0]
-    assert "opencritic_api_key_enc" in sql
-    assert "opencritic_key_rejected_at = NULL" in sql
-    assert params == (sub, opencritic_key)
-
-
-async def test_mark_rawg_key_rejected_updates_only_rawg_rejected_at():
+@pytest.mark.parametrize(
+    ("write", "expected_sql"),
+    [
+        (EnrichmentKeysRepository.mark_rawg_key_rejected, MARK_RAWG_KEY_REJECTED_SQL),
+        (EnrichmentKeysRepository.mark_opencritic_key_rejected, MARK_OPENCRITIC_KEY_REJECTED_SQL),
+        (EnrichmentKeysRepository.delete_rawg_key, DELETE_RAWG_KEY_SQL),
+        (EnrichmentKeysRepository.delete_opencritic_key, DELETE_OPENCRITIC_KEY_SQL),
+    ],
+)
+async def test_each_rejection_and_removal_runs_its_own_providers_statement(write, expected_sql):
     sub = new_identity_sub()
     pool = FakePool()
-    repo = EnrichmentKeysRepository(pool)
 
-    await repo.mark_rawg_key_rejected(sub)
+    await write(EnrichmentKeysRepository(pool), sub)
 
-    conn = pool.connections[0]
-    sql, params = conn.executed[0]
-    assert "rawg_key_rejected_at = now()" in sql
-    assert "opencritic_key_rejected_at" not in sql
-    assert params == (sub,)
-
-
-async def test_mark_opencritic_key_rejected_updates_only_opencritic_rejected_at():
-    sub = new_identity_sub()
-    pool = FakePool()
-    repo = EnrichmentKeysRepository(pool)
-
-    await repo.mark_opencritic_key_rejected(sub)
-
-    conn = pool.connections[0]
-    sql, params = conn.executed[0]
-    assert "opencritic_key_rejected_at = now()" in sql
-    assert "rawg_key_rejected_at" not in sql
-    assert params == (sub,)
-
-
-async def test_delete_rawg_key_clears_only_rawg_columns():
-    sub = new_identity_sub()
-    pool = FakePool()
-    repo = EnrichmentKeysRepository(pool)
-
-    await repo.delete_rawg_key(sub)
-
-    conn = pool.connections[0]
-    sql, params = conn.executed[0]
-    assert "rawg_api_key_enc = NULL" in sql
-    assert "rawg_added_at = NULL" in sql
-    assert "opencritic_api_key_enc" not in sql
-    assert params == (sub,)
-
-
-async def test_delete_opencritic_key_clears_only_opencritic_columns():
-    sub = new_identity_sub()
-    pool = FakePool()
-    repo = EnrichmentKeysRepository(pool)
-
-    await repo.delete_opencritic_key(sub)
-
-    conn = pool.connections[0]
-    sql, params = conn.executed[0]
-    assert "opencritic_api_key_enc = NULL" in sql
-    assert "opencritic_added_at = NULL" in sql
-    assert "rawg_api_key_enc" not in sql
-    assert params == (sub,)
+    assert pool.connections[0].executed == [(expected_sql, (sub,))]

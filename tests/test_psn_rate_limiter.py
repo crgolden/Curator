@@ -1,17 +1,12 @@
-"""Tests for RedisRateLimiter's sliding-window throttling, using a hand-written fake Redis sorted set."""
-
 from __future__ import annotations
 
-import asyncio
 import time
 
-from curator.psn.rate_limiter import RedisRateLimiter
-from test_values import lowercase_token, new_positive_count, new_short_interval, new_small_count
+from curator.psn.rate_limiter import EXPIRY_MARGIN_SECONDS, RedisRateLimiter
+from curator.testing.generated import lowercase_token, new_positive_count, new_short_interval, new_small_count
 
 
 class FakeRedis:
-    """Stands in for ``redis.asyncio.Redis``'s sorted-set API: an in-memory dict of member -> score."""
-
     def __init__(self) -> None:
         self.members: dict[str, float] = {}
         self.expire_calls: list[tuple[str, int]] = []
@@ -39,32 +34,38 @@ class FakeRedis:
         return True
 
 
-async def test_acquire_under_budget_does_not_sleep(monkeypatch):
-    sleeps: list[float] = []
-    monkeypatch.setattr(asyncio, "sleep", _record_sleep(sleeps))
+async def test_acquire_under_budget_does_not_pause():
+    pauses: list[float] = []
     redis = FakeRedis()
-    limiter = RedisRateLimiter(redis, max_requests=new_small_count(), window_seconds=new_positive_count())
+    limiter = RedisRateLimiter(
+        redis, max_requests=new_small_count(), window_seconds=new_positive_count(), pause=_recorder(pauses)
+    )
 
     await limiter.acquire()
 
-    assert sleeps == []
-    assert len(redis.members) == 1
+    assert pauses == []
+    (admitted_at,) = redis.members.values()
+    assert admitted_at <= time.time()
 
 
-async def test_acquire_over_budget_sleeps_out_the_oldest_entry(monkeypatch):
-    sleeps: list[float] = []
-    monkeypatch.setattr(asyncio, "sleep", _record_sleep(sleeps))
+async def test_acquire_over_budget_waits_out_the_oldest_entry():
+    pauses: list[float] = []
     redis = FakeRedis()
     now = time.time()
     max_requests = new_small_count()
     seed_age_seconds = new_small_count()
     redis.members = {lowercase_token(): now - seed_age_seconds for _ in range(max_requests)}
-    limiter = RedisRateLimiter(redis, max_requests=max_requests, window_seconds=new_short_interval().total_seconds())
+    limiter = RedisRateLimiter(
+        redis,
+        max_requests=max_requests,
+        window_seconds=new_short_interval().total_seconds(),
+        pause=_recorder(pauses),
+    )
 
     await limiter.acquire()
 
-    assert len(sleeps) == 1
-    assert sleeps[0] > 0
+    (paused_seconds,) = pauses
+    assert paused_seconds > 0
     assert len(redis.members) == max_requests + 1
 
 
@@ -78,22 +79,22 @@ async def test_acquire_prunes_entries_older_than_the_window():
 
     await limiter.acquire()
 
-    assert stale_member not in redis.members
-    assert len(redis.members) == 1
+    (remaining_member,) = redis.members
+    assert remaining_member != stale_member
 
 
 async def test_acquire_sets_expiry_on_the_key():
     redis = FakeRedis()
-    key = lowercase_token()
-    limiter = RedisRateLimiter(redis, key=key, max_requests=new_small_count(), window_seconds=60)
+    key, window_seconds = lowercase_token(), new_positive_count()
+    limiter = RedisRateLimiter(redis, key=key, max_requests=new_small_count(), window_seconds=window_seconds)
 
     await limiter.acquire()
 
-    assert redis.expire_calls[-1] == (key, 120)
+    assert redis.expire_calls[-1] == (key, window_seconds + EXPIRY_MARGIN_SECONDS)
 
 
-def _record_sleep(sleeps: list[float]):
-    async def _sleep(seconds: float) -> None:
-        sleeps.append(seconds)
+def _recorder(pauses: list[float]):
+    async def _pause(seconds: float) -> None:
+        pauses.append(seconds)
 
-    return _sleep
+    return _pause

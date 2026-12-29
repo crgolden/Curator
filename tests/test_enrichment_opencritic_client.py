@@ -1,5 +1,3 @@
-"""Tests for OpenCriticClient, using httpx.MockTransport (no network, no credentials)."""
-
 from __future__ import annotations
 
 from http import HTTPStatus
@@ -17,19 +15,19 @@ from curator.enrichment.opencritic_client import (
     OpenCriticClient,
 )
 from curator.http_headers import RETRY_AFTER_HEADER
-from test_values import lowercase_token, new_opaque_token, new_positive_count
+from curator.testing.generated import lowercase_token, new_opaque_token, new_positive_count
 
 API_KEY = new_opaque_token()
 
 
 class RequestRecorder:
     def __init__(self, responses: list[httpx.Response]):
-        self._responses = list(responses)
+        self._responses = iter(responses)
         self.requests: list[httpx.Request] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
-        return self._responses.pop(0)
+        return next(self._responses)
 
 
 def _client(recorder: RequestRecorder) -> OpenCriticClient:
@@ -64,9 +62,9 @@ async def test_validate_key_succeeds_on_200():
 
     await client.validate_key()
 
-    assert len(recorder.requests) == 1
-    assert recorder.requests[0].url.params[PLATFORMS_PARAM] == VALIDATION_PLATFORM
-    assert recorder.requests[0].headers[RAPIDAPI_KEY_HEADER] == API_KEY
+    [request] = recorder.requests
+    assert request.url.params[PLATFORMS_PARAM] == VALIDATION_PLATFORM
+    assert request.headers[RAPIDAPI_KEY_HEADER] == API_KEY
 
 
 def test_validation_request_uses_opencritics_published_names():

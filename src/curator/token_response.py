@@ -1,5 +1,3 @@
-"""The keys of the OAuth token response PSN issues, plus the two absolute expiry keys Curator adds to it."""
-
 from __future__ import annotations
 
 from typing import Final

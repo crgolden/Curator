@@ -1,23 +1,24 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated, Literal
+from http import HTTPStatus
+from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from curator.catalog.content_kind import GAME_KIND, ContentKind
-from curator.catalog.ps_plus_repository import PsPlusTier, WalkStoppedReason
+from curator.catalog.content_kind import CatalogKind, ContentKind
+from curator.catalog.ps_plus_repository import PsPlusTier
 from curator.catalog.ps_plus_walk_service import PsPlusWalkService
 from curator.catalog.repository import CatalogPrice, CatalogRepository, CatalogSortField, GameSummary
-from curator.catalog.store_backfill_service import NO_PRODUCTS, BackfillStoppedReason, StoreBackfillService
+from curator.catalog.stopped_reason import BackfillStoppedReason, WalkStoppedReason
+from curator.catalog.store_backfill_service import StoreBackfillService
 from curator.deps import optional_bearer, require_admin
 from curator.openapi_responses import (
-    BAD_GATEWAY_RESPONSE,
+    BAD_GATEWAY_RESPONSES,
     BEARER_ERROR_RESPONSES,
-    NOT_FOUND_RESPONSE,
-    SERVICE_UNAVAILABLE_RESPONSE,
-    UNPROCESSABLE_RESPONSE,
+    NOT_FOUND_RESPONSES,
+    UNPROCESSABLE_RESPONSES,
 )
 from curator.persistence.repository import Repository
 from curator.psn.store_client import PRODUCT_GENRES_FACET, PS4_GAMES_CATEGORY_ID, StoreCatalogClient
@@ -26,40 +27,65 @@ from curator.query_params import (
     CATEGORY_ID_PARAM,
     FRANCHISE_PARAM,
     GENRE_PARAM,
+    KIND_PARAM,
     LIMIT_PARAM,
+    NO_OFFSET,
     OFFSET_PARAM,
+    SEARCH_PARAM,
     SORT_DIR_PARAM,
     SORT_PARAM,
+    SortDirection,
 )
 from curator.token_validation import TokenClaims
 
-router = APIRouter(prefix="/catalog", tags=["catalog"])
+CATALOG_TAG: Final = "catalog"
+CATALOG_PATH: Final = "/catalog"
+GAMES_PATH: Final = CATALOG_PATH + "/games"
+GAME_PATH: Final = GAMES_PATH + "/{game_id}"
+GAME_COLLECTIONS_PATH: Final = GAME_PATH + "/collections"
+GENRES_PATH: Final = CATALOG_PATH + "/genres"
+GENRE_DRIFT_PATH: Final = GENRES_PATH + "/drift"
+BACKFILL_PATH: Final = CATALOG_PATH + "/backfill"
+PS_PLUS_WALK_PATH: Final = CATALOG_PATH + "/ps-plus/walk"
 
-CatalogKindQuery = Literal["game", "media_app", "add_on", "demo", "soundtrack", "theme", "subscription", "all"]
+router = APIRouter(tags=[CATALOG_TAG])
 
-PUBLIC_COLLECTIONS_LIMIT = 20
+PUBLIC_COLLECTIONS_LIMIT: Final = 20
 
-EXCLUDE_OWNED_PARAM = "excludeOwned"
+EXCLUDE_OWNED_PARAM: Final = "excludeOwned"
 
-DEFAULT_GAMES_LIMIT = 50
+DEFAULT_GAMES_LIMIT: Final = 50
 
-MAX_GAMES_LIMIT = 200
+MAX_GAMES_LIMIT: Final = 200
 
-ALL_CATEGORIES_EMPTY_MESSAGE = (
+DEFAULT_BACKFILL_PAGES_PER_CATEGORY: Final = 20
+
+STORE_CATALOG_CLIENT_STATE: Final = "store_catalog_client"
+STORE_BACKFILL_SERVICE_STATE: Final = "store_backfill_service"
+PS_PLUS_WALK_SERVICE_STATE: Final = "ps_plus_walk_service"
+
+JSON_DUMP_MODE: Final = "json"
+
+ALL_CATEGORIES_EMPTY_MESSAGE: Final = (
     "Every requested category returned an empty grid. The storefront answered, so these "
     "are most likely not storefront category ids. A 2xx here would be indistinguishable "
     "from having backfilled every category."
 )
+NO_SUCH_GAME_DETAIL: Final = "No such game."
+STORE_CATALOG_CLIENT_MISSING_DETAIL: Final = "PlayStation Store catalog client is not configured."
+STORE_BACKFILL_SERVICE_MISSING_DETAIL: Final = "PlayStation Store backfill service is not configured."
+PS_PLUS_WALK_SERVICE_MISSING_DETAIL: Final = "PS Plus catalog walk is not configured."
+NO_FACET_DETAIL: Final = (
+    "Category {category_id} publishes no '{facet}' facet, so it cannot answer this question. An empty delta "
+    "here would read as 'no drift' when nothing was compared."
+)
+
+
+def no_facet_detail(category_id: str) -> str:
+    return NO_FACET_DETAIL.format(category_id=category_id, facet=PRODUCT_GENRES_FACET)
 
 
 class CatalogPriceResponse(BaseModel):
-    """The storefront price the most recent catalog walk recorded for a game.
-
-    :param base_cents: The list price in cents, or ``None`` when the storefront shows no amount (``Free``,
-        ``Included``).
-    :param discounted_cents: The current price in cents, or ``None`` on the same terms.
-    """
-
     is_free: bool | None
     tied_to_subscription: bool | None
     base_cents: int | None
@@ -69,12 +95,6 @@ class CatalogPriceResponse(BaseModel):
 
 
 class GameSummaryResponse(BaseModel):
-    """One game in a catalog browsing page.
-
-    :param content_kind: What the catalog knows the entry to be; ``None`` when never classified.
-    :param price: ``None`` when no walk has carried a price for the game.
-    """
-
     game_id: str
     canonical_title: str
     franchise: str | None
@@ -91,8 +111,6 @@ class GameSummaryResponse(BaseModel):
 
 
 class PublicCollectionSummaryResponse(BaseModel):
-    """One public collection containing a game."""
-
     definition_id: str
     name: str
     share_slug: str
@@ -101,17 +119,11 @@ class PublicCollectionSummaryResponse(BaseModel):
 
 
 class GameCollectionsResponse(BaseModel):
-    """The ``GET /catalog/games/{gameId}/collections`` response body.
-
-    :param total: How many public collections contain the game, beyond the listed page.
-    """
-
     collections: list[PublicCollectionSummaryResponse]
     total: int
 
 
 def to_game_summary_response(game: GameSummary) -> GameSummaryResponse:
-    """Project one catalogued game into the shape every catalog-shaped route returns."""
     return GameSummaryResponse(
         game_id=game.game_id,
         canonical_title=game.canonical_title,
@@ -143,29 +155,16 @@ def _price_response(price: CatalogPrice | None) -> CatalogPriceResponse | None:
 
 
 class CatalogGamesResponse(BaseModel):
-    """The ``GET /catalog/games`` response body.
-
-    :param excluded_owned: How many games matching the same filters were dropped because the caller
-        already holds them. Only ever non-zero for an ``excludeOwned`` request, and it is what stops a
-        client having to work out why a page came back empty -- "nothing matches that name" and "you
-        already own every match" are otherwise the same empty list, and telling them apart in the browser
-        would put a domain rule there.
-    """
-
     games: list[GameSummaryResponse]
     total: int = 0
     excluded_owned: int = 0
 
 
 class CatalogGenresResponse(BaseModel):
-    """The ``GET /catalog/genres`` response body."""
-
     genres: list[str] = []
 
 
 class CatalogGenreDriftResponse(BaseModel):
-    """The ``GET /catalog/genres/drift`` response body."""
-
     category_id: str
     missing_from_table: list[str] = []
     missing_from_facet: list[str] = []
@@ -173,8 +172,6 @@ class CatalogGenreDriftResponse(BaseModel):
 
 
 class CategoryBackfillResult(BaseModel):
-    """What one category's walk achieved, and where to resume it."""
-
     category_id: str
     next_offset: int
     completed: bool
@@ -186,15 +183,11 @@ class CategoryBackfillResult(BaseModel):
 
 
 class BackfillRejectedDetail(BaseModel):
-    """The ``detail`` of the 422 ``POST /catalog/backfill`` answers when every category was empty."""
-
     message: str
     categories: list[CategoryBackfillResult]
 
 
 class CatalogBackfillResponse(BaseModel):
-    """The ``POST /catalog/backfill`` response body."""
-
     completed: bool
     games_created: int
     covers_cached: int
@@ -202,30 +195,16 @@ class CatalogBackfillResponse(BaseModel):
 
 
 class CatalogBackfillRequest(BaseModel):
-    """Body for ``POST /catalog/backfill``."""
-
     category_ids: list[str]
-    max_pages_per_category: int | None = 20
+    max_pages_per_category: int | None = DEFAULT_BACKFILL_PAGES_PER_CATEGORY
     start_offsets: dict[str, int] = {}
 
 
 class PsPlusWalkRequest(BaseModel):
-    """Body for ``POST /catalog/ps-plus/walk``.
-
-    :param max_pages_per_category: Stop each category after this many pages; ``None`` walks to the last
-        page, which is the only walk that can mark departures.
-    """
-
     max_pages_per_category: int | None = None
 
 
 class PsPlusCategoryWalkResult(BaseModel):
-    """What one PS Plus category's walk achieved.
-
-    :param coverage_shortfall: How many products a completed walk never saw because the category moved
-        under the cursor; a walk with a shortfall marks no departures, so re-run it.
-    """
-
     category_id: str
     tier: PsPlusTier
     walk_id: str
@@ -238,25 +217,23 @@ class PsPlusCategoryWalkResult(BaseModel):
 
 
 class PsPlusWalkResponse(BaseModel):
-    """The ``POST /catalog/ps-plus/walk`` response body."""
-
     categories: list[PsPlusCategoryWalkResult]
 
 
-@router.get("/games", responses={**BEARER_ERROR_RESPONSES})
+@router.get(GAMES_PATH, responses=BEARER_ERROR_RESPONSES)
 async def list_games(
     request: Request,
     claims: Annotated[TokenClaims | None, Depends(optional_bearer)],
-    q: Annotated[str | None, Query()] = None,
+    search: Annotated[str | None, Query(alias=SEARCH_PARAM)] = None,
     franchise: Annotated[str | None, Query(alias=FRANCHISE_PARAM)] = None,
     genre: Annotated[str | None, Query(alias=GENRE_PARAM)] = None,
     aaa_tier: Annotated[str | None, Query(alias=AAA_TIER_PARAM)] = None,
     exclude_owned: Annotated[bool, Query(alias=EXCLUDE_OWNED_PARAM)] = False,
-    kind: Annotated[CatalogKindQuery, Query()] = GAME_KIND,
-    sort: Annotated[CatalogSortField, Query(alias=SORT_PARAM)] = "title",
-    sort_dir: Annotated[Literal["asc", "desc"], Query(alias=SORT_DIR_PARAM)] = "asc",
+    kind: Annotated[CatalogKind, Query(alias=KIND_PARAM)] = CatalogKind.GAME,
+    sort: Annotated[CatalogSortField, Query(alias=SORT_PARAM)] = CatalogSortField.TITLE,
+    sort_dir: Annotated[SortDirection, Query(alias=SORT_DIR_PARAM)] = SortDirection.ASC,
     limit: Annotated[int, Query(ge=1, le=MAX_GAMES_LIMIT, alias=LIMIT_PARAM)] = DEFAULT_GAMES_LIMIT,
-    offset: Annotated[int, Query(ge=0, alias=OFFSET_PARAM)] = 0,
+    offset: Annotated[int, Query(ge=NO_OFFSET, alias=OFFSET_PARAM)] = NO_OFFSET,
 ) -> CatalogGamesResponse:
     """Browse the shared game catalog, optionally filtered by title, franchise, genre, or publisher tier.
 
@@ -281,7 +258,7 @@ async def list_games(
     """
     repository: CatalogRepository = request.app.state.catalog_repository
     page = await repository.list_games(
-        search=q,
+        search=search,
         franchise=franchise,
         genre=genre,
         aaa_tier=aaa_tier,
@@ -300,7 +277,7 @@ async def list_games(
     )
 
 
-@router.get("/games/{game_id}", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.get(GAME_PATH, responses=NOT_FOUND_RESPONSES)
 async def get_game(
     request: Request, game_id: str, claims: Annotated[TokenClaims | None, Depends(optional_bearer)]
 ) -> GameSummaryResponse:
@@ -312,7 +289,7 @@ async def get_game(
     repository: CatalogRepository = request.app.state.catalog_repository
     game = await repository.get_game(game_id, await _trophy_harvesting_sub(request, claims))
     if game is None:
-        raise HTTPException(status_code=404, detail="No such game.")
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=NO_SUCH_GAME_DETAIL)
 
     return to_game_summary_response(game)
 
@@ -325,7 +302,7 @@ async def _trophy_harvesting_sub(request: Request, claims: TokenClaims | None) -
     return claims.sub if link is not None and link.harvest_trophies else None
 
 
-@router.get("/games/{game_id}/collections")
+@router.get(GAME_COLLECTIONS_PATH)
 async def get_game_collections(request: Request, game_id: str) -> GameCollectionsResponse:
     """List the public collections that contain a game, newest first. Anonymous, and never varies by
     viewer: the answer lands on an indexed page.
@@ -352,7 +329,7 @@ async def get_game_collections(request: Request, game_id: str) -> GameCollection
     )
 
 
-@router.get("/genres")
+@router.get(GENRES_PATH)
 async def list_genres(request: Request) -> CatalogGenresResponse:
     """List the genres ``GET /catalog/games`` can actually be filtered by.
 
@@ -362,9 +339,7 @@ async def list_genres(request: Request) -> CatalogGenresResponse:
     return CatalogGenresResponse(genres=await repository.list_genres())
 
 
-@router.get(
-    "/genres/drift", responses={**BEARER_ERROR_RESPONSES, 502: BAD_GATEWAY_RESPONSE, 503: SERVICE_UNAVAILABLE_RESPONSE}
-)
+@router.get(GENRE_DRIFT_PATH, responses=BAD_GATEWAY_RESPONSES)
 async def genre_vocabulary_drift(
     request: Request,
     _claims: Annotated[TokenClaims, Depends(require_admin)],
@@ -392,19 +367,13 @@ async def genre_vocabulary_drift(
         always constructs one, so no deployment reaches that arm; it is a guard against a test or a
         future factory that leaves the attribute unset, not a deployment mode.
     """
-    store_client: StoreCatalogClient | None = getattr(request.app.state, "store_catalog_client", None)
+    store_client: StoreCatalogClient | None = getattr(request.app.state, STORE_CATALOG_CLIENT_STATE, None)
     if store_client is None:
-        raise HTTPException(status_code=503, detail="PlayStation Store catalog client is not configured.")
+        raise HTTPException(status_code=HTTPStatus.SERVICE_UNAVAILABLE, detail=STORE_CATALOG_CLIENT_MISSING_DETAIL)
 
     census = await store_client.facet_census(category_id, PRODUCT_GENRES_FACET)
     if census is None:
-        raise HTTPException(
-            status_code=502,
-            detail=(
-                f"Category {category_id} publishes no '{PRODUCT_GENRES_FACET}' facet, so it cannot answer "
-                f"this question. An empty delta here would read as 'no drift' when nothing was compared."
-            ),
-        )
+        raise HTTPException(status_code=HTTPStatus.BAD_GATEWAY, detail=no_facet_detail(category_id))
 
     repository: CatalogRepository = request.app.state.catalog_repository
     stored = set(await repository.list_genre_vocabulary())
@@ -417,9 +386,7 @@ async def genre_vocabulary_drift(
     )
 
 
-@router.post(
-    "/backfill", responses={**BEARER_ERROR_RESPONSES, 422: UNPROCESSABLE_RESPONSE, 503: SERVICE_UNAVAILABLE_RESPONSE}
-)
+@router.post(BACKFILL_PATH, responses=UNPROCESSABLE_RESPONSES)
 async def backfill_catalog(
     request: Request, body: CatalogBackfillRequest, _claims: Annotated[TokenClaims, Depends(require_admin)]
 ) -> CatalogBackfillResponse:
@@ -435,9 +402,9 @@ async def backfill_catalog(
         being told only that the whole request failed. 503, if ``app.state.store_backfill_service`` is
         absent -- ``create_app`` always constructs one, so no deployment reaches that arm.
     """
-    backfill_service: StoreBackfillService | None = getattr(request.app.state, "store_backfill_service", None)
+    backfill_service: StoreBackfillService | None = getattr(request.app.state, STORE_BACKFILL_SERVICE_STATE, None)
     if backfill_service is None:
-        raise HTTPException(status_code=503, detail="PlayStation Store backfill service is not configured.")
+        raise HTTPException(status_code=HTTPStatus.SERVICE_UNAVAILABLE, detail=STORE_BACKFILL_SERVICE_MISSING_DETAIL)
 
     summary = await backfill_service.backfill(
         body.category_ids,
@@ -457,11 +424,11 @@ async def backfill_catalog(
         )
         for progress in summary.categories
     ]
-    if categories and all(result.stopped_reason == NO_PRODUCTS for result in categories):
+    if categories and all(result.stopped_reason == WalkStoppedReason.NO_PRODUCTS for result in categories):
         raise HTTPException(
-            status_code=422,
+            status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
             detail=BackfillRejectedDetail(message=ALL_CATEGORIES_EMPTY_MESSAGE, categories=categories).model_dump(
-                mode="json"
+                mode=JSON_DUMP_MODE
             ),
         )
 
@@ -473,7 +440,7 @@ async def backfill_catalog(
     )
 
 
-@router.post("/ps-plus/walk", responses={**BEARER_ERROR_RESPONSES, 503: SERVICE_UNAVAILABLE_RESPONSE})
+@router.post(PS_PLUS_WALK_PATH, responses=BEARER_ERROR_RESPONSES)
 async def walk_ps_plus_catalog(
     request: Request, body: PsPlusWalkRequest, _claims: Annotated[TokenClaims, Depends(require_admin)]
 ) -> PsPlusWalkResponse:
@@ -487,9 +454,9 @@ async def walk_ps_plus_catalog(
     :raises fastapi.HTTPException: 503, if ``app.state.ps_plus_walk_service`` is absent, which no
         deployment reaches because ``create_app`` always constructs one.
     """
-    walk_service: PsPlusWalkService | None = getattr(request.app.state, "ps_plus_walk_service", None)
+    walk_service: PsPlusWalkService | None = getattr(request.app.state, PS_PLUS_WALK_SERVICE_STATE, None)
     if walk_service is None:
-        raise HTTPException(status_code=503, detail="PS Plus catalog walk is not configured.")
+        raise HTTPException(status_code=HTTPStatus.SERVICE_UNAVAILABLE, detail=PS_PLUS_WALK_SERVICE_MISSING_DETAIL)
 
     results = await walk_service.walk_all(max_pages_per_category=body.max_pages_per_category)
     return PsPlusWalkResponse(

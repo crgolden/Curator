@@ -1,10 +1,3 @@
-"""Field names of a PlayStation Store product or concept node.
-
-Both gateways publish the same node shape: the anonymous storefront's ``categoryGridRetrieve`` product
-(:mod:`curator.psn.store_client`) and the authenticated mobile gateway's universal-search result
-(:mod:`curator.psn.social_client`). The names live here once so the two readers cannot drift apart.
-"""
-
 from __future__ import annotations
 
 from typing import Final

@@ -1,7 +1,3 @@
-"""Tests for GET/PUT /games/{game_id}/measured-sizes[/{platform}], using create_app() with a fake
-CollectionsRepository.
-"""
-
 from __future__ import annotations
 
 from http import HTTPStatus
@@ -14,10 +10,18 @@ from curator import measured_sizes_routes
 from curator.app import create_app
 from curator.collections.repository import MeasuredSize
 from curator.measured_sizes_routes import MeasuredSizeResponse, SetMeasuredSizeRequest
+from curator.openapi_responses import error_detail
 from curator.persistence.crypto import TokenCrypto
-from curator.psn.title_platform import PS1, PS2, PS3, PS4, PS5, PSP, PSVITA, platform_vocabulary_message
+from curator.psn.title_platform import ConsolePlatform, platform_vocabulary_message
+from curator.testing.generated import (
+    lowercase_token,
+    new_game_id,
+    new_identity_sub,
+    new_opaque_token,
+    new_size_gb,
+    new_utc_instant,
+)
 from test_routes import FakeAgentFactory, FakeRepository, FakeTokenValidator, _bearer, _claims, _make_settings, _path
-from test_values import lowercase_token, new_game_id, new_identity_sub, new_opaque_token, new_size_gb, new_utc_instant
 
 SUB_A = new_identity_sub()
 SUB_B = new_identity_sub()
@@ -30,9 +34,6 @@ _SIZES = TypeAdapter(list[MeasuredSizeResponse])
 
 
 class FakeCollectionsRepository:
-    """Only the two methods this route family calls -- same one-purpose-per-test-file convention as
-    ``test_storage_devices_routes.FakeCollectionsRepository``."""
-
     def __init__(self, sizes=None):
         self._sizes: dict[tuple[str, str], MeasuredSize] = {(s.game_id, s.platform): s for s in (sizes or [])}
         self.upsert_calls: list[tuple[str, str, float, str]] = []
@@ -111,17 +112,19 @@ def test_sets_a_measured_size_recorded_by_the_caller():
     client, validator = _build(repo)
     validator.register(TOKEN_A, _claims(sub=SUB_A))
 
-    response = client.put(_set_path(client, game_id, PS5), json=_size_body(size_gb), headers=_bearer(TOKEN_A))
+    response = client.put(
+        _set_path(client, game_id, ConsolePlatform.PS5), json=_size_body(size_gb), headers=_bearer(TOKEN_A)
+    )
 
     assert response.status_code == HTTPStatus.OK
     assert MeasuredSizeResponse.model_validate(response.json()) == MeasuredSizeResponse(
         game_id=game_id,
-        platform=PS5,
+        platform=ConsolePlatform.PS5,
         size_gb=size_gb,
         recorded_by=SUB_A,
         recorded_at=_FIXED_NOW.isoformat(),
     )
-    assert repo.upsert_calls == [(game_id, PS5, size_gb, SUB_A)]
+    assert repo.upsert_calls == [(game_id, ConsolePlatform.PS5, size_gb, SUB_A)]
 
 
 def test_any_authenticated_user_may_contribute_a_measured_size_not_only_the_first_contributor():
@@ -130,7 +133,11 @@ def test_any_authenticated_user_may_contribute_a_measured_size_not_only_the_firs
     repo = FakeCollectionsRepository(
         sizes=[
             MeasuredSize(
-                game_id=game_id, platform=PS5, size_gb=new_size_gb(), recorded_by=SUB_A, recorded_at=_FIXED_NOW
+                game_id=game_id,
+                platform=ConsolePlatform.PS5,
+                size_gb=new_size_gb(),
+                recorded_by=SUB_A,
+                recorded_at=_FIXED_NOW,
             )
         ]
     )
@@ -138,7 +145,7 @@ def test_any_authenticated_user_may_contribute_a_measured_size_not_only_the_firs
     validator.register(TOKEN_B, _claims(sub=SUB_B))
 
     response = client.put(
-        _set_path(client, game_id, PS5), json=_size_body(contributed_size_gb), headers=_bearer(TOKEN_B)
+        _set_path(client, game_id, ConsolePlatform.PS5), json=_size_body(contributed_size_gb), headers=_bearer(TOKEN_B)
     )
 
     assert response.status_code == HTTPStatus.OK
@@ -156,13 +163,14 @@ def test_rejects_a_platform_outside_the_platforms_table():
     )
 
     assert response.status_code == HTTPStatus.BAD_REQUEST
-    assert response.json()["detail"] == platform_vocabulary_message()
+    assert error_detail(response.json()) == platform_vocabulary_message()
 
 
-@pytest.mark.parametrize("platform", [PS3, PSVITA, PSP, PS2, PS1])
+@pytest.mark.parametrize(
+    "platform",
+    [ConsolePlatform.PS3, ConsolePlatform.PSVITA, ConsolePlatform.PSP, ConsolePlatform.PS2, ConsolePlatform.PS1],
+)
 def test_accepts_a_legacy_platform_the_schema_already_allows(platform):
-    """game_measured_sizes.platform is a foreign key to platforms, which carries seven rows. Narrowing
-    the route to the PS5/PS4 pair rejected five platforms the database was happy to store."""
     client, validator = _build()
     validator.register(TOKEN_A, _claims(sub=SUB_A))
 
@@ -177,10 +185,10 @@ def test_accepts_a_legacy_platform_the_schema_already_allows(platform):
 def test_lists_measured_sizes_for_both_platforms():
     game_id = new_game_id()
     ps4_size = MeasuredSize(
-        game_id=game_id, platform=PS4, size_gb=new_size_gb(), recorded_by=SUB_A, recorded_at=_FIXED_NOW
+        game_id=game_id, platform=ConsolePlatform.PS4, size_gb=new_size_gb(), recorded_by=SUB_A, recorded_at=_FIXED_NOW
     )
     ps5_size = MeasuredSize(
-        game_id=game_id, platform=PS5, size_gb=new_size_gb(), recorded_by=SUB_A, recorded_at=_FIXED_NOW
+        game_id=game_id, platform=ConsolePlatform.PS5, size_gb=new_size_gb(), recorded_by=SUB_A, recorded_at=_FIXED_NOW
     )
     repo = FakeCollectionsRepository(sizes=[ps4_size, ps5_size])
     client, validator = _build(repo)

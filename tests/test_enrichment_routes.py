@@ -1,5 +1,3 @@
-"""Tests for POST /enrichment/runs, admin-scoped, using create_app() with a fake QueuePublisher."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -26,19 +24,25 @@ from curator.jobs.repository import (
 )
 from curator.jobs.staleness import STALE_RUN_THRESHOLD, lease_lapsed_reason, no_progress_reason
 from curator.persistence.crypto import TokenCrypto
+from curator.testing.generated import (
+    lowercase_token,
+    new_opaque_token,
+    new_result_summary,
+    new_run_id,
+    new_short_interval,
+)
 from test_routes import FakeAgentFactory, FakeRepository, FakeTokenValidator, _bearer, _claims, _make_settings, _path
-from test_values import lowercase_token, new_opaque_token, new_result_summary, new_run_id, new_short_interval
 
-_QUEUED_STATUS = "queued"
+_QUEUED_STATUS = lowercase_token()
 
 
 class FakePublisher:
     def __init__(self):
         self.run_id = new_run_id()
-        self.enrichment_calls = 0
+        self.published: list[str] = []
 
     async def publish_enrichment_run(self):
-        self.enrichment_calls += 1
+        self.published.append(self.run_id)
         return self.run_id
 
 
@@ -146,7 +150,7 @@ def test_non_admin_scope_is_forbidden():
     response = client.post(_path(client, enrichment_routes.start_enrichment_run), headers=_bearer(token))
 
     assert response.status_code == HTTPStatus.FORBIDDEN
-    assert publisher.enrichment_calls == 0
+    assert publisher.published == []
 
 
 def test_admin_scope_publishes_and_returns_run_id():
@@ -157,7 +161,7 @@ def test_admin_scope_publishes_and_returns_run_id():
 
     assert response.status_code == HTTPStatus.ACCEPTED
     assert EnrichmentRunResponse.model_validate(response.json()) == EnrichmentRunResponse(run_id=publisher.run_id)
-    assert publisher.enrichment_calls == 1
+    assert publisher.published == [publisher.run_id]
 
 
 def test_a_live_in_flight_run_is_returned_rather_than_queueing_a_second_one():
@@ -176,7 +180,7 @@ def test_a_live_in_flight_run_is_returned_rather_than_queueing_a_second_one():
 
     assert response.status_code == HTTPStatus.ACCEPTED
     assert EnrichmentRunResponse.model_validate(response.json()) == EnrichmentRunResponse(run_id=in_flight_run_id)
-    assert publisher.enrichment_calls == 0
+    assert publisher.published == []
     assert job_runs.marked_failed == []
 
 
@@ -196,7 +200,7 @@ def test_a_running_run_whose_lease_lapsed_is_superseded_by_a_fresh_one():
 
     assert response.status_code == HTTPStatus.ACCEPTED
     assert EnrichmentRunResponse.model_validate(response.json()) == EnrichmentRunResponse(run_id=publisher.run_id)
-    assert publisher.enrichment_calls == 1
+    assert publisher.published == [publisher.run_id]
     assert job_runs.marked_failed == [(lapsed_run_id, lease_lapsed_reason(ENRICHMENT_RUN_NOUN))]
 
 
@@ -215,7 +219,7 @@ def test_a_queued_run_that_made_no_progress_for_a_day_is_superseded():
     response = client.post(_path(client, enrichment_routes.start_enrichment_run), headers=_bearer(token))
 
     assert response.status_code == HTTPStatus.ACCEPTED
-    assert publisher.enrichment_calls == 1
+    assert publisher.published == [publisher.run_id]
     assert job_runs.marked_failed == [(stuck_run_id, no_progress_reason(ENRICHMENT_RUN_NOUN))]
 
 
@@ -229,7 +233,7 @@ def test_a_terminal_run_never_blocks_a_new_one():
 
     assert response.status_code == HTTPStatus.ACCEPTED
     assert EnrichmentRunResponse.model_validate(response.json()) == EnrichmentRunResponse(run_id=publisher.run_id)
-    assert publisher.enrichment_calls == 1
+    assert publisher.published == [publisher.run_id]
 
 
 def test_queue_not_configured_returns_503():
@@ -284,8 +288,6 @@ def test_get_latest_run_404_when_no_run_ever_queued():
 
 
 def test_get_latest_run_route_is_not_captured_by_the_run_id_route():
-    """/runs/latest must resolve to the dedicated route, not get captured as run_id='latest' by
-    /runs/{run_id} -- this only holds if /runs/latest is registered first in enrichment_routes.py."""
     run_id = new_run_id()
     run = FakeJobRun(run_id, JOB_KIND_ENRICHMENT, JOB_STATUS_SUCCEEDED)
     client, validator, _publisher = _build(FakeJobRunsRepository([run]))
@@ -389,8 +391,6 @@ def test_cancel_stands_a_stuck_queued_run_down_and_returns_it():
 
 
 def test_a_cancelled_run_no_longer_blocks_a_fresh_one():
-    """The whole point of cancelling: POST /enrichment/runs returned the stuck run's id until 24h of
-    staleness elapsed, so an operator had no remedy at all."""
     stuck_run_id = new_run_id()
     job_runs = FakeJobRunsRepository([FakeJobRun(stuck_run_id, JOB_KIND_ENRICHMENT, _QUEUED_STATUS)])
     client, validator, publisher = _build(job_runs)
@@ -400,7 +400,7 @@ def test_a_cancelled_run_no_longer_blocks_a_fresh_one():
     response = client.post(_path(client, enrichment_routes.start_enrichment_run), headers=_bearer(token))
 
     assert EnrichmentRunResponse.model_validate(response.json()) == EnrichmentRunResponse(run_id=publisher.run_id)
-    assert publisher.enrichment_calls == 1
+    assert publisher.published == [publisher.run_id]
 
 
 def test_cancel_409_when_the_run_has_already_finished():
@@ -412,10 +412,10 @@ def test_cancel_409_when_the_run_has_already_finished():
     response = client.post(_cancel_path(client, run_id), headers=_bearer(token))
 
     assert response.status_code == HTTPStatus.CONFLICT
-    assert job_runs.runs[run_id].status == JOB_STATUS_SUCCEEDED, "a late cancel must not rewrite a finished outcome"
+    assert job_runs.runs[run_id].status == JOB_STATUS_SUCCEEDED
 
 
-def test_cancel_404_when_run_is_not_an_enrichment_kind():
+def test_a_library_refresh_is_ownership_checked_so_the_admin_route_never_cancels_it():
     run_id = new_run_id()
     job_runs = FakeJobRunsRepository([FakeJobRun(run_id, JOB_KIND_LIBRARY_REFRESH, _QUEUED_STATUS)])
     client, validator, _publisher = _build(job_runs)
@@ -424,9 +424,7 @@ def test_cancel_404_when_run_is_not_an_enrichment_kind():
     response = client.post(_cancel_path(client, run_id), headers=_bearer(token))
 
     assert response.status_code == HTTPStatus.NOT_FOUND
-    assert job_runs.runs[run_id].status == _QUEUED_STATUS, (
-        "a library refresh is ownership-checked, so it must not be cancellable through the admin route"
-    )
+    assert job_runs.runs[run_id].status == _QUEUED_STATUS
 
 
 def test_cancel_404_when_unknown_run_id():

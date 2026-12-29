@@ -1,5 +1,3 @@
-"""Tests for default_capacity_gb(), the POST /consoles auto-assign-a-default-size lookup (WP3)."""
-
 from __future__ import annotations
 
 import pytest
@@ -10,7 +8,7 @@ from curator.collections.console_model_defaults import (
     UNKNOWN_PLATFORM_FALLBACK_GB,
     default_capacity_gb,
 )
-from test_values import lowercase_token
+from curator.testing.generated import lowercase_token
 
 
 @pytest.mark.parametrize("model", list(MODEL_CAPACITY_GB))

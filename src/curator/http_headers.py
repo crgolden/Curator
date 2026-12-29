@@ -9,6 +9,7 @@ FORM_URLENCODED_CONTENT_TYPE = "application/x-www-form-urlencoded"
 COOKIE_HEADER = "Cookie"
 LOCATION_HEADER = "location"
 RETRY_AFTER_HEADER = "Retry-After"
+FORWARDED_FOR_HEADER = "X-Forwarded-For"
 
 GET_METHOD = "GET"
 POST_METHOD = "POST"

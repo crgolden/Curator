@@ -5,17 +5,16 @@ import contextlib
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from typing import Protocol
+from typing import Final, Protocol
 
 from curator.catalog.ps_plus_walk_service import PsPlusWalkProgress
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_WALK_INTERVAL = timedelta(days=7)
-
-DEFAULT_CHECK_INTERVAL_SECONDS = 3600.0
-
-DEFAULT_MAX_PAGES_PER_CATEGORY = 20
+DEFAULT_WALK_INTERVAL: Final = timedelta(days=7)
+DEFAULT_CHECK_INTERVAL_SECONDS: Final = 3600.0
+DEFAULT_MAX_PAGES_PER_CATEGORY: Final = 20
+SCHEDULED_WALK_FAILED_MESSAGE: Final = "Scheduled PS Plus catalog walk failed"
 
 
 class PsPlusWalker(Protocol):
@@ -66,7 +65,7 @@ class PsPlusWalkScheduler:
                 return False
             await self._walker.walk_all(max_pages_per_category=self._max_pages_per_category)
         except Exception:
-            logger.exception("Scheduled PS Plus catalog walk failed")
+            logger.exception(SCHEDULED_WALK_FAILED_MESSAGE)
             return False
         return True
 

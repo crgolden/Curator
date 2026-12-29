@@ -1,11 +1,3 @@
-"""Tests for PsnSession's async auth bootstrap, refresh, and request plumbing.
-
-Ported from ``psnpy``'s ``test_psn_api.py``, rewritten async against ``httpx.MockTransport`` (the async
-equivalent of that suite's ``requests.Session.request`` monkeypatch) instead of a real network call, with a
-hand-written fake token store and rate limiter -- no ``unittest.mock`` anywhere, matching this repo's
-testing convention.
-"""
-
 from __future__ import annotations
 
 import time
@@ -37,18 +29,34 @@ from curator.psn.session import (
     AUTHORIZE_URL,
     CODE_PARAM,
     ERROR_PARAM,
+    FOREIGN_URL_MESSAGE,
     GRANT_TYPE_PARAM,
+    NO_CREDENTIAL_MESSAGE,
+    NO_EXPIRY_MESSAGE,
     OFFLINE_ACCESS_TYPE,
     READ_ATTEMPTS,
     REDIRECT_URI,
     REFRESH_TOKEN_GRANT,
+    REJECTED_NPSSO_MESSAGE,
+    REQUEST_REJECTED_MESSAGE,
     TOKEN_URL,
+    TRAVERSAL_MESSAGE,
     PsnSession,
     is_transient_psn_failure,
     npsso_cookie,
 )
 from curator.psn.social_client import CPSS_URI, GAMING_LOUNGE_URI
 from curator.psn.trophy_client import GAMES_LIST_URI, TROPHIES_URI
+from curator.testing.generated import (
+    lowercase_token,
+    new_access_token_lifetime_seconds,
+    new_endpoint_url,
+    new_opaque_token,
+    new_positive_count,
+    new_refresh_token_lifetime_seconds,
+)
+from curator.testing.message_patterns import exactly
+from curator.testing.outside_values import PLAIN_HTTP_SCHEME
 from curator.token_response import (
     ACCESS_TOKEN_EXPIRES_AT_KEY,
     ACCESS_TOKEN_KEY,
@@ -59,24 +67,14 @@ from curator.token_response import (
     SCOPE_KEY,
     TOKEN_TYPE_KEY,
 )
-from test_values import (
-    lowercase_token,
-    new_access_token_lifetime_seconds,
-    new_endpoint_url,
-    new_opaque_token,
-    new_positive_count,
-    new_refresh_token_lifetime_seconds,
-)
+
+_NO_WAIT = 0
 
 
 @pytest.fixture
 def no_retry_backoff(monkeypatch):
-    """Collapse the retry backoff so a test that exhausts attempts doesn't spend seconds sleeping.
-
-    ``_request`` reads the multiplier at call time, so patching the module attribute is enough.
-    """
-    monkeypatch.setattr(curator.psn.session, "RETRY_BACKOFF_MULTIPLIER_SECONDS", 0)
-    monkeypatch.setattr(curator.psn.session, "RETRY_MAX_WAIT_SECONDS", 0)
+    monkeypatch.setattr(curator.psn.session, "RETRY_BACKOFF_MULTIPLIER_SECONDS", _NO_WAIT)
+    monkeypatch.setattr(curator.psn.session, "RETRY_MAX_WAIT_SECONDS", _NO_WAIT)
 
 
 class FakeTokenStore:
@@ -97,10 +95,10 @@ class FakeTokenStore:
 
 class FakeRateLimiter:
     def __init__(self):
-        self.acquire_calls = 0
+        self.acquired: list[None] = []
 
     async def acquire(self):
-        self.acquire_calls += 1
+        self.acquired.append(None)
 
 
 def _token_response(**overrides):
@@ -123,7 +121,6 @@ def _live_token_response(**overrides):
 
 
 def _redirect(**query):
-    """The authorization endpoint's answer: a redirect to the app's own scheme carrying ``query``."""
     return httpx.Response(httpx.codes.FOUND, headers={LOCATION_HEADER: f"{REDIRECT_URI}?{urlencode(query)}"})
 
 
@@ -136,27 +133,16 @@ def _form(request):
 
 
 class RequestRecorder:
-    """Records every request an ``httpx.MockTransport`` receives and returns a queued response per call."""
-
-    def __init__(self, responses: list[httpx.Response]):
-        self._responses = list(responses)
+    def __init__(self, answers: list[httpx.Response | httpx.TransportError]):
+        self._answers = iter(answers)
         self.requests: list[httpx.Request] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
-        return self._responses.pop(0)
-
-
-class ConnectFailsOnceThenAnswers:
-    def __init__(self, body: dict[str, str]):
-        self._body = body
-        self.requests: list[httpx.Request] = []
-
-    def __call__(self, request: httpx.Request) -> httpx.Response:
-        self.requests.append(request)
-        if len(self.requests) == 1:
-            raise httpx.ConnectError(lowercase_token(), request=request)
-        return httpx.Response(HTTPStatus.OK, json=self._body)
+        answer = next(self._answers)
+        if isinstance(answer, httpx.TransportError):
+            raise answer
+        return answer
 
 
 def _session(recorder, *, npsso=None, token_store=None, rate_limiter=None) -> PsnSession:
@@ -188,16 +174,13 @@ async def test_bootstrap_from_npsso_sets_token():
     assert session.token_response[ACCESS_TOKEN_KEY] == issued[ACCESS_TOKEN_KEY]
     assert session.token_response[ACCESS_TOKEN_EXPIRES_AT_KEY] > time.time()
     authorize_request, token_request = recorder.requests
-    authorize_endpoint = urlparse(str(authorize_request.url))._replace(query="").geturl()
+    authorize_endpoint = str(authorize_request.url.copy_with(query=None))
     assert (authorize_request.method, authorize_endpoint) == (GET_METHOD, AUTHORIZE_URL)
     assert authorize_request.headers[COOKIE_HEADER] == npsso_cookie(npsso)
     assert (token_request.method, str(token_request.url)) == (POST_METHOD, TOKEN_URL)
 
 
 async def test_bootstrap_requests_offline_access():
-    """access_type=offline is what makes PSN issue a refresh_token at all -- a real production bug once had
-    this missing, silently downgrading every user's link to an access-token-only session that expired in
-    ~1 hour. The pin locks the value; the second assert proves the request carries it."""
     issued = _token_response()
     recorder = RequestRecorder(
         [_redirect(**{CODE_PARAM: new_opaque_token()}), httpx.Response(HTTPStatus.OK, json=issued)]
@@ -230,8 +213,10 @@ async def test_bootstrap_raises_on_expired_npsso():
     recorder = RequestRecorder([_redirect(**{ERROR_PARAM: lowercase_token()})])
     session = _session(recorder, npsso=new_opaque_token())
 
-    with pytest.raises(PsnAuthError, match="expired or is incorrect"):
+    with pytest.raises(PsnAuthError) as refused:
         await session._ensure_fresh()
+
+    assert str(refused.value) == REJECTED_NPSSO_MESSAGE
 
 
 async def test_restore_uses_cached_token_without_bootstrapping():
@@ -266,7 +251,7 @@ async def test_expired_cached_token_triggers_refresh_and_persists_it():
 async def test_restore_requires_npsso_or_cached_token():
     empty_store = FakeTokenStore(saved=None)
 
-    with pytest.raises(ValueError, match="No cached token and no npsso"):
+    with pytest.raises(ValueError, match=exactly(NO_CREDENTIAL_MESSAGE)):
         await PsnSession.restore(None, empty_store)
 
 
@@ -292,8 +277,10 @@ async def test_post_raises_psn_auth_error_on_401():
     psn_url = _psn_url()
     payload = {lowercase_token(): lowercase_token()}
 
-    with pytest.raises(PsnAuthError, match="401"):
+    with pytest.raises(PsnAuthError) as refused:
         await session.post(psn_url, json=payload)
+
+    assert str(refused.value) == REQUEST_REJECTED_MESSAGE.format(status_code=HTTPStatus.UNAUTHORIZED)
 
 
 async def test_patch_put_delete_attach_bearer():
@@ -333,7 +320,7 @@ def _psn_host_suffixed_url():
 
 
 def _plain_http_psn_url():
-    return urlparse(_psn_url())._replace(scheme="http").geturl()
+    return urlparse(_psn_url())._replace(scheme=PLAIN_HTTP_SCHEME).geturl()
 
 
 @pytest.mark.parametrize("make_url", [_foreign_host_url, _psn_host_suffixed_url, _plain_http_psn_url])
@@ -342,7 +329,12 @@ async def test_a_request_to_anything_but_a_psn_host_over_https_is_refused(make_u
     session = await _authenticated(recorder)
     refused_url = make_url()
 
-    with pytest.raises(ValueError, match="non-PSN URL"):
+    with pytest.raises(
+        ValueError,
+        match=exactly(
+            FOREIGN_URL_MESSAGE.format(scheme=urlparse(refused_url).scheme, hostname=urlparse(refused_url).hostname)
+        ),
+    ):
         await session.get(refused_url)
 
     assert recorder.requests == []
@@ -353,7 +345,7 @@ async def test_a_path_that_escapes_its_endpoint_is_refused():
     session = await _authenticated(recorder)
     escaping_url = f"{GAMING_LOUNGE_URI}/../../{lowercase_token()}"
 
-    with pytest.raises(ValueError, match="traversal segment"):
+    with pytest.raises(ValueError, match=exactly(TRAVERSAL_MESSAGE)):
         await session.get(escaping_url)
 
     assert recorder.requests == []
@@ -377,8 +369,6 @@ async def test_a_path_that_escapes_its_endpoint_is_refused():
     ],
 )
 def test_every_base_url_a_psn_client_calls_is_allowed(base_url):
-    """Parametrized over the clients' own base URLs rather than over the allowlist, so a client that moves
-    to a host the allowlist does not name fails here instead of in production."""
     assert PsnSession._verified_url(base_url) == base_url
 
 
@@ -390,7 +380,7 @@ async def test_every_request_acquires_the_rate_limiter():
 
     await session.get(_psn_url())
 
-    assert rate_limiter.acquire_calls == 1
+    assert rate_limiter.acquired == [None]
 
 
 async def test_run_with_reauth_refreshes_once_then_retries_when_there_is_no_npsso():
@@ -468,8 +458,10 @@ async def test_a_token_response_without_expires_in_is_an_auth_failure():
     session = _session(RequestRecorder([httpx.Response(HTTPStatus.OK, json=issued)]), npsso=new_opaque_token())
     refresh_token = new_opaque_token()
 
-    with pytest.raises(PsnAuthError, match=EXPIRES_IN_KEY):
+    with pytest.raises(PsnAuthError) as refused:
         await session._exchange(grant_type=REFRESH_TOKEN_GRANT, refresh_token=refresh_token)
+
+    assert str(refused.value) == NO_EXPIRY_MESSAGE
 
 
 async def test_run_with_reauth_reraises_the_original_error_when_the_refresh_grant_is_refused():
@@ -509,13 +501,14 @@ async def test_a_read_gives_up_after_the_attempt_budget(no_retry_backoff):
 
 async def test_a_read_retries_a_transport_failure(no_retry_backoff):
     body = {lowercase_token(): lowercase_token()}
-    transport = ConnectFailsOnceThenAnswers(body)
-    session = await _restored(transport, _live_token_response())
+    answers = [httpx.ConnectError(lowercase_token()), httpx.Response(HTTPStatus.OK, json=body)]
+    recorder = RequestRecorder(answers)
+    session = await _authenticated(recorder)
 
     response = await session.get(_psn_url())
 
     assert response.json() == body
-    assert len(transport.requests) == 2
+    assert len(recorder.requests) == len(answers)
 
 
 async def test_a_write_is_never_retried_because_it_could_apply_twice(no_retry_backoff):
@@ -527,7 +520,7 @@ async def test_a_write_is_never_retried_because_it_could_apply_twice(no_retry_ba
     with pytest.raises(httpx.HTTPStatusError):
         await session.post(psn_url, json=payload)
 
-    assert len(recorder.requests) == 1
+    [_only_attempt] = recorder.requests
 
 
 async def test_a_read_does_not_retry_a_deliberate_4xx(no_retry_backoff):
@@ -538,7 +531,7 @@ async def test_a_read_does_not_retry_a_deliberate_4xx(no_retry_backoff):
     with pytest.raises(httpx.HTTPStatusError):
         await session.get(psn_url)
 
-    assert len(recorder.requests) == 1
+    [_only_attempt] = recorder.requests
 
 
 async def test_a_read_does_not_retry_an_auth_rejection(no_retry_backoff):
@@ -549,7 +542,7 @@ async def test_a_read_does_not_retry_an_auth_rejection(no_retry_backoff):
     with pytest.raises(PsnAuthError):
         await session.get(psn_url)
 
-    assert len(recorder.requests) == 1
+    [_only_attempt] = recorder.requests
 
 
 @pytest.mark.parametrize(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Annotated
+from http import HTTPStatus
+from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
@@ -15,19 +16,22 @@ from curator.deps import (
     require_bearer,
     require_preference,
 )
-from curator.openapi_responses import BEARER_ERROR_RESPONSES, NOT_FOUND_RESPONSE, UNAUTHORIZED_RESPONSE
+from curator.openapi_responses import (
+    NOT_FOUND_RESPONSES,
+)
 from curator.psn.device_registrations import collapse_by_device_id
 from curator.psn.errors import PsnAuthError
 from curator.psn.models import AccountDevice
 from curator.psn.social_client import SocialClient, SocialClientFactory
 from curator.token_validation import TokenClaims
 
-router = APIRouter(tags=["devices"])
+DEVICES_TAG: Final = "devices"
+DEVICES_PATH: Final = "/devices"
+
+router = APIRouter(tags=[DEVICES_TAG])
 
 
 class AccountDeviceResponse(BaseModel):
-    """A single registered console/device, as returned by ``GET /devices``."""
-
     device_id: str | None
     device_type: str | None
     device_name: str | None
@@ -38,12 +42,10 @@ class AccountDeviceResponse(BaseModel):
 
 
 class DevicesResponse(BaseModel):
-    """The ``GET /devices`` response body."""
-
     devices: list[AccountDeviceResponse]
 
 
-@router.get("/devices", responses={**BEARER_ERROR_RESPONSES, 401: UNAUTHORIZED_RESPONSE, 404: NOT_FOUND_RESPONSE})
+@router.get(DEVICES_PATH, responses=NOT_FOUND_RESPONSES)
 async def get_devices(request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]) -> DevicesResponse:
     """Return the consoles/devices registered to the caller's own PSN account.
 
@@ -57,12 +59,12 @@ async def get_devices(request: Request, claims: Annotated[TokenClaims, Depends(r
         try:
             client: SocialClient = await social_client_factory(claims.sub)
         except RuntimeError as exc:
-            raise HTTPException(status_code=404, detail=PREFERENCE_NOT_LINKED_DETAIL) from exc
+            raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=PREFERENCE_NOT_LINKED_DETAIL) from exc
 
         try:
             devices = await client.devices()
         except PsnAuthError as exc:
-            raise HTTPException(status_code=401, detail=PSN_AUTH_FAILED_DETAIL) from exc
+            raise HTTPException(status_code=HTTPStatus.UNAUTHORIZED, detail=PSN_AUTH_FAILED_DETAIL) from exc
 
     collections_repository: CollectionsRepository = request.app.state.collections_repository
     console_id_by_device = await collections_repository.list_console_device_links(claims.sub)

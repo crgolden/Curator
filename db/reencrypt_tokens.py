@@ -1,44 +1,51 @@
-"""Re-encrypts secrets at rest from Fernet to AES-256-GCM, using ``CURATOR_TOKEN_KEY`` for both.
-
-Usage::
-
-    python db/reencrypt_tokens.py <database_url> [--dry-run]
-
-Idempotent: run it before every app deploy. ``--dry-run`` reports and writes nothing. Exits non-zero if
-any blob decrypts under neither scheme. See ``AGENTS/REPOS/Curator.md`` for why this exists and when to run it.
-"""
-
 from __future__ import annotations
 
 import enum
 import sys
 from dataclasses import dataclass, field
-from typing import NamedTuple
+from typing import Final, NamedTuple
 
+import console_io
 import psycopg
 from cryptography.fernet import Fernet
 from cryptography.fernet import InvalidToken as FernetInvalidToken
 
-from curator.persistence.crypto import InvalidToken, TokenCrypto
+from curator.persistence.config import resolve_setting
+from curator.persistence.crypto import KEY_ENCODING, TOKEN_KEY_ENV, InvalidToken, TokenCrypto
+
+MAIN_MODULE: Final = "__main__"
+DRY_RUN_OPTION: Final = "--dry-run"
+USAGE_EXIT_CODE: Final = 2
+USAGE_LINE: Final = f"Usage: python db/reencrypt_tokens.py <database_url> [{DRY_RUN_OPTION}]"
+MISSING_KEY_MESSAGE: Final = f"{TOKEN_KEY_ENV} is not set; cannot read the existing Fernet blobs."
+REKEYED: Final = "re-keyed"
+WOULD_REKEY: Final = "would re-key"
+COUNTS_LINE: Final = (
+    "{name}: {rekeyed_as} {rekeyed}, already AES-GCM {already_aes}, empty {empty}, unreadable {unreadable}"
+)
+UNREADABLE_LINE: Final = "  unreadable under both Fernet and AES-GCM: {name} {key}"
+UNREADABLE_MESSAGE: Final = (
+    "{total} blob(s) decrypt under neither scheme. They were written under a "
+    f"different {TOKEN_KEY_ENV}; re-keying cannot recover them and the affected users must "
+    "re-link. Resolve before deploying."
+)
+ENCRYPTED_ROWS_SQL: Final = "SELECT {primary_key}, {column} FROM {table} WHERE {column} IS NOT NULL"
+REKEY_ROW_SQL: Final = "UPDATE {table} SET {column} = %s WHERE {primary_key} = %s"
 
 
 class EncryptedColumns(NamedTuple):
-    """A table holding secrets at rest, and the columns of it that do."""
-
     table: str
     primary_key: str
     columns: tuple[str, ...]
 
 
-TARGETS: tuple[EncryptedColumns, ...] = (
+TARGETS: Final[tuple[EncryptedColumns, ...]] = (
     EncryptedColumns("psn_links", "identity_sub", ("token_response_enc",)),
     EncryptedColumns("user_enrichment_keys", "identity_sub", ("rawg_api_key_enc", "opencritic_api_key_enc")),
 )
 
 
 class Disposition(enum.Enum):
-    """What a stored blob needs, as decided by :func:`classify`."""
-
     REKEY = "rekey"
     ALREADY_AES = "already_aes"
     EMPTY = "empty"
@@ -47,8 +54,6 @@ class Disposition(enum.Enum):
 
 @dataclass
 class Counts:
-    """How each blob was classified, aggregated per column."""
-
     rekeyed: int = 0
     already_aes: int = 0
     empty: int = 0
@@ -56,12 +61,6 @@ class Counts:
 
 
 def reencrypt(database_url: str, *, dry_run: bool = False) -> dict[str, Counts]:
-    """Re-encrypt every Fernet blob in :data:`TARGETS` under AES-256-GCM.
-
-    :param database_url: The ``postgresql://`` connection string to re-key.
-    :param dry_run: When true, classify every blob and report, but write nothing.
-    :returns: Counts keyed by ``table.column``.
-    """
     crypto = TokenCrypto.from_config()
     fernet = Fernet(_fernet_key())
     results: dict[str, Counts] = {}
@@ -72,7 +71,7 @@ def reencrypt(database_url: str, *, dry_run: bool = False) -> dict[str, Counts]:
                 counts = Counts()
                 results[f"{table}.{column}"] = counts
                 with conn.cursor() as cur:
-                    cur.execute(f"SELECT {primary_key}, {column} FROM {table} WHERE {column} IS NOT NULL")
+                    cur.execute(ENCRYPTED_ROWS_SQL.format(primary_key=primary_key, column=column, table=table))
                     rows = cur.fetchall()
 
                 for key, blob in rows:
@@ -91,7 +90,7 @@ def reencrypt(database_url: str, *, dry_run: bool = False) -> dict[str, Counts]:
                     if not dry_run:
                         with conn.cursor() as cur:
                             cur.execute(
-                                f"UPDATE {table} SET {column} = %s WHERE {primary_key} = %s",
+                                REKEY_ROW_SQL.format(table=table, column=column, primary_key=primary_key),
                                 (crypto.encrypt(plaintext), key),
                             )
 
@@ -104,13 +103,6 @@ def reencrypt(database_url: str, *, dry_run: bool = False) -> dict[str, Counts]:
 
 
 def classify(blob: bytes, crypto: TokenCrypto, fernet: Fernet) -> tuple[Disposition, bytes | None]:
-    """Decide what a stored blob needs, and recover its plaintext when it needs re-keying.
-
-    :param blob: The stored bytes.
-    :param crypto: The AES-256-GCM implementation the application now uses.
-    :param fernet: Fernet under the same key, to read what the old implementation wrote.
-    :returns: The disposition, and the plaintext when the disposition is ``REKEY``.
-    """
     if not blob:
         return Disposition.EMPTY, None
 
@@ -123,50 +115,46 @@ def classify(blob: bytes, crypto: TokenCrypto, fernet: Fernet) -> tuple[Disposit
 
     try:
         return Disposition.REKEY, fernet.decrypt(blob)
-    except (FernetInvalidToken, ValueError):
+    except FernetInvalidToken, ValueError:
         return Disposition.UNREADABLE, None
 
 
 def _fernet_key() -> bytes:
-    """:returns: ``CURATOR_TOKEN_KEY``, the key both schemes use.
-
-    :raises SystemExit: If it is not set.
-    """
-    from curator.persistence.config import resolve_setting
-
-    value = resolve_setting(None, env_names=("CURATOR_TOKEN_KEY",))
+    value = resolve_setting(None, env_names=(TOKEN_KEY_ENV,))
     if not value:
-        raise SystemExit("CURATOR_TOKEN_KEY is not set; cannot read the existing Fernet blobs.")
-    return value.encode("ascii")
+        raise SystemExit(MISSING_KEY_MESSAGE)
+    return value.encode(KEY_ENCODING)
 
 
 def main() -> None:
-    arguments = [argument for argument in sys.argv[1:] if argument != "--dry-run"]
-    dry_run = "--dry-run" in sys.argv[1:]
+    arguments = [argument for argument in sys.argv[1:] if argument != DRY_RUN_OPTION]
+    dry_run = DRY_RUN_OPTION in sys.argv[1:]
     if len(arguments) != 1:
-        print("Usage: python db/reencrypt_tokens.py <database_url> [--dry-run]", file=sys.stderr)
-        raise SystemExit(2)
+        console_io.warn(USAGE_LINE)
+        raise SystemExit(USAGE_EXIT_CODE)
 
     results = reencrypt(arguments[0], dry_run=dry_run)
 
-    prefix = "would re-key" if dry_run else "re-keyed"
+    rekeyed_as = WOULD_REKEY if dry_run else REKEYED
     unreadable_total = 0
     for name, counts in results.items():
         unreadable_total += len(counts.unreadable)
-        print(
-            f"{name}: {prefix} {counts.rekeyed}, already AES-GCM {counts.already_aes}, "
-            f"empty {counts.empty}, unreadable {len(counts.unreadable)}"
+        console_io.show(
+            COUNTS_LINE.format(
+                name=name,
+                rekeyed_as=rekeyed_as,
+                rekeyed=counts.rekeyed,
+                already_aes=counts.already_aes,
+                empty=counts.empty,
+                unreadable=len(counts.unreadable),
+            )
         )
         for key in counts.unreadable:
-            print(f"  unreadable under both Fernet and AES-GCM: {name} {key}", file=sys.stderr)
+            console_io.warn(UNREADABLE_LINE.format(name=name, key=key))
 
     if unreadable_total:
-        raise SystemExit(
-            f"{unreadable_total} blob(s) decrypt under neither scheme. They were written under a "
-            "different CURATOR_TOKEN_KEY; re-keying cannot recover them and the affected users must "
-            "re-link. Resolve before deploying."
-        )
+        raise SystemExit(UNREADABLE_MESSAGE.format(total=unreadable_total))
 
 
-if __name__ == "__main__":
+if __name__ == MAIN_MODULE:
     main()

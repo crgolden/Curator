@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import re
-from typing import Annotated, Literal
+from collections.abc import Callable
+from http import HTTPStatus
+from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel
@@ -17,12 +19,12 @@ from curator.audit.repository import (
 from curator.collections.repository import VISIBILITY_PUBLIC, CollectionsRepository
 from curator.deps import require_bearer
 from curator.library.repository import LibraryRepository, LibrarySortField
-from curator.library_routes import LibraryGenresResponse
+from curator.library_routes import DEFAULT_LIBRARY_LIMIT, MAX_LIBRARY_LIMIT, LibraryGenresResponse
 from curator.openapi_responses import (
-    BAD_REQUEST_RESPONSE,
+    BAD_REQUEST_OR_NOT_FOUND_RESPONSES,
+    BAD_REQUEST_RESPONSES,
     BEARER_ERROR_RESPONSES,
-    FORBIDDEN_RESPONSE,
-    NOT_FOUND_RESPONSE,
+    NOT_FOUND_RESPONSES,
 )
 from curator.persistence.follow_repository import FollowEdge, FollowRepository
 from curator.persistence.profile_link_repository import ProfileLink, ProfileLinkRepository, profile_link_url
@@ -32,22 +34,47 @@ from curator.psn.errors import PsnAuthError
 from curator.psn.models import TrophyCounts
 from curator.psn.social_client import SocialClientFactory
 from curator.psn.trophy_client import TrophyClientFactory
-from curator.query_params import SORT_DIR_PARAM
+from curator.query_params import NO_OFFSET, SORT_DIR_PARAM, SortDirection
 from curator.token_validation import TokenClaims
 from curator.trophy_routes import TrophyCountsResponse
 
-router = APIRouter(tags=["profile"])
+PROFILE_TAG: Final = "profile"
+PROFILE_SETTINGS_PATH: Final = "/me/profile-settings"
+PROFILE_LINK_SITES_PATH: Final = "/me/profile-link-sites"
+PROFILE_LINKS_PATH: Final = "/me/profile-links"
+PROFILE_LINK_PATH: Final = PROFILE_LINKS_PATH + "/{site_key}"
+USER_PATH: Final = "/users/{sub}"
+USER_PROFILE_PATH: Final = USER_PATH + "/profile"
+USER_FOLLOW_PATH: Final = USER_PATH + "/follow"
+USER_FOLLOWERS_PATH: Final = USER_PATH + "/followers"
+USER_FOLLOWING_PATH: Final = USER_PATH + "/following"
+USER_LIBRARY_PATH: Final = USER_PATH + "/library"
+USER_LIBRARY_GENRES_PATH: Final = USER_LIBRARY_PATH + "/genres"
+USER_COLLECTIONS_PATH: Final = USER_PATH + "/collections"
 
-_USER_NOT_FOUND_DETAIL = "User not found."
-_TROPHIES_LOOKUP = "trophies"
-_IDENTITY_LOOKUP = "identity"
+router = APIRouter(tags=[PROFILE_TAG])
 
-_HANDLE_PATTERN = re.compile(r"[A-Za-z0-9_-]{3,16}")
+DEFAULT_FOLLOWS_LIMIT: Final = 50
+MAX_FOLLOWS_LIMIT: Final = 200
+
+MIN_HANDLE_LENGTH: Final = 3
+MAX_HANDLE_LENGTH: Final = 16
+HANDLE_PUNCTUATION: Final = "_-"
+_HANDLE_PATTERN: Final = re.compile(rf"[A-Za-z0-9{HANDLE_PUNCTUATION}]{{{MIN_HANDLE_LENGTH},{MAX_HANDLE_LENGTH}}}")
+
+_USER_NOT_FOUND_DETAIL: Final = "User not found."
+UNKNOWN_SITE_DETAIL: Final = "Unknown site."
+INVALID_HANDLE_DETAIL: Final = (
+    f"Handle must be {MIN_HANDLE_LENGTH}-{MAX_HANDLE_LENGTH} characters: letters, digits, - or _."
+)
+SELF_FOLLOW_DETAIL: Final = "Cannot follow yourself."
+SECTION_NOT_PUBLIC_DETAIL: Final = "This section of the user's profile is not public."
+
+_TROPHIES_LOOKUP: Final = "trophies"
+_IDENTITY_LOOKUP: Final = "identity"
 
 
 class ProfileSettingsResponse(BaseModel):
-    """The ``GET/PUT /me/profile-settings`` response body."""
-
     is_public: bool
     show_library: bool
     show_collections: bool
@@ -56,8 +83,6 @@ class ProfileSettingsResponse(BaseModel):
 
 
 class ProfileSettingsRequest(BaseModel):
-    """The ``PUT /me/profile-settings`` request body."""
-
     is_public: bool
     show_library: bool
     show_collections: bool
@@ -66,35 +91,16 @@ class ProfileSettingsRequest(BaseModel):
 
 
 class ProfileTrophySummaryResponse(BaseModel):
-    """The trophy section of ``GET /users/{sub}/profile``."""
-
     level: int
     tier: int
     earned: TrophyCountsResponse
 
 
 class ProfileIdentityResponse(BaseModel):
-    """The identity section of ``GET /users/{sub}/profile``.
-
-    No ``region`` field, structurally -- PSN only ever exposes an account's region to that account itself,
-    which makes it useless for a cross-user viewer's-own-token lookup like this one (see the module
-    docstring). This is a deliberate omission from the response shape, not a value dropped after the fact.
-    """
-
     online_id: str
 
 
 class PublicProfileResponse(BaseModel):
-    """The ``GET /users/{sub}/profile`` response body.
-
-    **Any field added here must state whether it is gated.** ``library_count``/``collections_count`` are
-    null whenever the matching ``*_visible`` flag is false, because ``GET /users/{sub}/library`` already
-    403s for a viewer of a private profile -- returning the count would hand that viewer the single most
-    useful fact behind the 403 through the front door. ``created_at`` and the follower counts are
-    ungated: they describe the account rather than its content, and the existing 404-vs-200 on an
-    unknown sub already discloses that an account exists.
-    """
-
     sub: str
     psn_account_id: str | None
     is_public: bool
@@ -114,20 +120,11 @@ class PublicProfileResponse(BaseModel):
 
 
 class ProfileLinkSiteResponse(BaseModel):
-    """One allowlisted site, for the settings form's options."""
-
     site_key: str
     display_name: str
 
 
 class ProfileLinkResponse(BaseModel):
-    """One of a user's declared profile links, with its URL resolved from the site's own template.
-
-    ``url`` is built by Curator from ``profile_link_sites.url_template``, never supplied by a caller --
-    the only user-controlled part is ``handle``, and it is charset-validated before it is stored. A
-    client may render ``url`` into an ``href`` without treating it as untrusted input.
-    """
-
     site_key: str
     display_name: str
     handle: str
@@ -135,31 +132,21 @@ class ProfileLinkResponse(BaseModel):
 
 
 class ProfileLinkRequest(BaseModel):
-    """The ``PUT /me/profile-links/{site_key}`` request body."""
-
     handle: str
 
 
 class FollowListEntryResponse(BaseModel):
-    """One entry of ``GET /users/{sub}/followers``/``following``."""
-
     sub: str
     psn_account_id: str | None
     followed_at: str
 
 
 class FollowListResponse(BaseModel):
-    """The ``GET /users/{sub}/followers``/``following`` response body."""
-
     entries: list[FollowListEntryResponse]
     total: int
 
 
 class ProfileLibraryGameResponse(BaseModel):
-    """One entry of ``GET /users/{sub}/library`` -- same shape as ``curator.library_routes
-    .LibraryGameResponse``, the caller's-own equivalent. No privacy reduction versus the owner's own
-    view: every field here describes the game, not the viewing user."""
-
     game_id: str
     title: str
     genre: str | None
@@ -177,22 +164,11 @@ class ProfileLibraryGameResponse(BaseModel):
 
 
 class ProfileLibraryPageResponse(BaseModel):
-    """The ``GET /users/{sub}/library`` response body -- same shape as ``curator.library_routes
-    .LibraryPageResponse``, the caller's-own equivalent."""
-
     games: list[ProfileLibraryGameResponse]
     total: int
 
 
 class ProfileDefinitionResponse(BaseModel):
-    """One entry of ``GET /users/{sub}/collections`` -- same shape as ``curator.collections_routes
-    .DefinitionResponse``, the caller's-own equivalent, minus the fields only the owner needs to re-run it.
-
-    ``item_count`` (0019) is what this response was missing before: a viewer previously had no way to
-    tell what was even in a listed collection short of opening ``GET /public/collections/{share_slug}``
-    for each one -- name and kind alone don't say whether it holds 3 games or 300.
-    """
-
     definition_id: str
     name: str
     kind: str
@@ -200,7 +176,7 @@ class ProfileDefinitionResponse(BaseModel):
     item_count: int
 
 
-@router.get("/me/profile-settings", responses={**BEARER_ERROR_RESPONSES})
+@router.get(PROFILE_SETTINGS_PATH, responses=BEARER_ERROR_RESPONSES)
 async def get_my_profile_settings(
     request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> ProfileSettingsResponse:
@@ -213,7 +189,7 @@ async def get_my_profile_settings(
     return _settings_response(settings)
 
 
-@router.put("/me/profile-settings", responses={**BEARER_ERROR_RESPONSES})
+@router.put(PROFILE_SETTINGS_PATH, responses=BEARER_ERROR_RESPONSES)
 async def set_my_profile_settings(
     body: ProfileSettingsRequest, request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> ProfileSettingsResponse:
@@ -239,7 +215,7 @@ async def set_my_profile_settings(
     )
 
 
-@router.get("/me/profile-link-sites", responses={**BEARER_ERROR_RESPONSES})
+@router.get(PROFILE_LINK_SITES_PATH, responses=BEARER_ERROR_RESPONSES)
 async def list_profile_link_sites(
     request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> list[ProfileLinkSiteResponse]:
@@ -252,7 +228,7 @@ async def list_profile_link_sites(
     return [ProfileLinkSiteResponse(site_key=site.site_key, display_name=site.display_name) for site in sites]
 
 
-@router.get("/me/profile-links", responses={**BEARER_ERROR_RESPONSES})
+@router.get(PROFILE_LINKS_PATH, responses=BEARER_ERROR_RESPONSES)
 async def get_my_profile_links(
     request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> list[ProfileLinkResponse]:
@@ -261,7 +237,7 @@ async def get_my_profile_links(
     return [_link_response(link) for link in await repository.list_for_user(claims.sub)]
 
 
-@router.put("/me/profile-links/{site_key}", responses={**BEARER_ERROR_RESPONSES, 400: BAD_REQUEST_RESPONSE})
+@router.put(PROFILE_LINK_PATH, responses=BAD_REQUEST_RESPONSES)
 async def set_my_profile_link(
     site_key: str, body: ProfileLinkRequest, request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> ProfileLinkResponse:
@@ -275,11 +251,11 @@ async def set_my_profile_link(
 
     sites = {site.site_key: site for site in await repository.list_sites()}
     if site_key not in sites:
-        raise HTTPException(status_code=400, detail="Unknown site.")
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=UNKNOWN_SITE_DETAIL)
 
     handle = body.handle.strip()
     if not _HANDLE_PATTERN.fullmatch(handle):
-        raise HTTPException(status_code=400, detail="Handle must be 3-16 characters: letters, digits, - or _.")
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=INVALID_HANDLE_DETAIL)
 
     await repository.upsert_link(claims.sub, site_key, handle)
     site = sites[site_key]
@@ -291,23 +267,23 @@ async def set_my_profile_link(
     )
 
 
-@router.delete("/me/profile-links/{site_key}", status_code=204, responses={**BEARER_ERROR_RESPONSES})
+@router.delete(PROFILE_LINK_PATH, status_code=HTTPStatus.NO_CONTENT, responses=BEARER_ERROR_RESPONSES)
 async def delete_my_profile_link(
     site_key: str, request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> Response:
     """Remove the caller's link for one site. Idempotent -- always 204."""
     repository: ProfileLinkRepository = request.app.state.profile_link_repository
     await repository.delete_link(claims.sub, site_key)
-    return Response(status_code=204)
+    return Response(status_code=HTTPStatus.NO_CONTENT)
 
 
-@router.get("/users/{sub}/profile", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.get(USER_PROFILE_PATH, responses=NOT_FOUND_RESPONSES)
 async def get_user_profile(
     sub: str, request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> PublicProfileResponse:
     """Return ``sub``'s public profile, as seen by the caller.
 
-    Follow status/counts are never gated by ``is_public`` (see the module docstring). A non-owner viewing
+    Follow status/counts are never gated by ``is_public``. A non-owner viewing
     a private profile still gets ``200`` -- with ``psn_account_id=None``, ``library_visible=False``,
     ``collections_visible=False``, ``trophies=None``, ``identity=None``, ``library_count=None`` and
     ``collections_count=None`` -- rather than a 403 or 404, since the follow graph and counts are always
@@ -324,7 +300,7 @@ async def get_user_profile(
     repository: Repository = request.app.state.repository
     created_at = await repository.get_created_at(sub)
     if created_at is None:
-        raise HTTPException(status_code=404, detail=_USER_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=_USER_NOT_FOUND_DETAIL)
 
     profile_repository: ProfileRepository = request.app.state.profile_repository
     follow_repository: FollowRepository = request.app.state.follow_repository
@@ -404,14 +380,6 @@ async def _cross_user_trophies(
     target_link: LinkRecord | None,
     viewer_can_see_public_sections: bool,
 ) -> ProfileTrophySummaryResponse | None:
-    """Build the profile's trophy section using the *viewer's own* ``TrophyClient``, called with the
-    *target's* ``account_id`` -- see the module docstring for why this is safe.
-
-    Degrades silently (returns ``None``) rather than raising whenever the section isn't showable for any
-    reason: not gated in, the target has no linked account id, the viewer has no PSN link of their own, or
-    PSN rejects the viewer's stored token. None of these are the caller's fault, and a page render must
-    never 500/403 over another user's PSN state.
-    """
     if not (
         viewer_can_see_public_sections
         and target_settings.show_trophies
@@ -440,14 +408,6 @@ async def _cross_user_identity(
     target_link: LinkRecord | None,
     viewer_can_see_public_sections: bool,
 ) -> ProfileIdentityResponse | None:
-    """Build the profile's identity section using the *viewer's own* ``SocialClient``, called with the
-    *target's* ``account_id``. Same degrade-silently rationale as :func:`_cross_user_trophies`.
-
-    Not built from ``identity_client_factory``/``AccountClient`` -- ``GET /identity``'s own self-only
-    mechanism has no cross-user-by-``account_id`` overload. Only ``SocialClient.online_id()`` and
-    ``TrophyClient.trophy_summary(account_id=...)`` support targeting another account; this is a factual
-    constraint of the real PSN client code, not a design choice.
-    """
     if not (
         viewer_can_see_public_sections
         and target_settings.show_identity
@@ -471,11 +431,7 @@ async def _cross_user_identity(
     return ProfileIdentityResponse(online_id=online_id)
 
 
-@router.post(
-    "/users/{sub}/follow",
-    status_code=204,
-    responses={**BEARER_ERROR_RESPONSES, 400: BAD_REQUEST_RESPONSE, 404: NOT_FOUND_RESPONSE},
-)
+@router.post(USER_FOLLOW_PATH, status_code=HTTPStatus.NO_CONTENT, responses=BAD_REQUEST_OR_NOT_FOUND_RESPONSES)
 async def follow_user(sub: str, request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]) -> Response:
     """Follow ``sub``.
 
@@ -488,17 +444,17 @@ async def follow_user(sub: str, request: Request, claims: Annotated[TokenClaims,
     """
     repository: Repository = request.app.state.repository
     if not await repository.user_exists(sub):
-        raise HTTPException(status_code=404, detail=_USER_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=_USER_NOT_FOUND_DETAIL)
     if sub == claims.sub:
-        raise HTTPException(status_code=400, detail="Cannot follow yourself.")
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=SELF_FOLLOW_DETAIL)
 
     follow_repository: FollowRepository = request.app.state.follow_repository
     async with recorded(request_recorder(request), claims.sub, ACTION_FOLLOWED, sub):
         await follow_repository.follow(claims.sub, sub)
-    return Response(status_code=204)
+    return Response(status_code=HTTPStatus.NO_CONTENT)
 
 
-@router.delete("/users/{sub}/follow", status_code=204, responses={**BEARER_ERROR_RESPONSES})
+@router.delete(USER_FOLLOW_PATH, status_code=HTTPStatus.NO_CONTENT, responses=BEARER_ERROR_RESPONSES)
 async def unfollow_user(
     sub: str, request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> Response:
@@ -512,24 +468,24 @@ async def unfollow_user(
     if removed:
         audit_repository: AccountActionLogRepository = request.app.state.audit_repository
         await audit_repository.log(claims.sub, ACTION_UNFOLLOWED, sub)
-    return Response(status_code=204)
+    return Response(status_code=HTTPStatus.NO_CONTENT)
 
 
-@router.get("/users/{sub}/followers", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.get(USER_FOLLOWERS_PATH, responses=NOT_FOUND_RESPONSES)
 async def get_followers(
     sub: str,
     request: Request,
     claims: Annotated[TokenClaims, Depends(require_bearer)],
-    limit: Annotated[int, Query(ge=1, le=200)] = 50,
-    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=MAX_FOLLOWS_LIMIT)] = DEFAULT_FOLLOWS_LIMIT,
+    offset: Annotated[int, Query(ge=NO_OFFSET)] = NO_OFFSET,
 ) -> FollowListResponse:
-    """List the users following ``sub``, newest first. Not gated by ``is_public`` (see the module docstring).
+    """List the users following ``sub``, newest first. Not gated by ``is_public``.
 
     :raises fastapi.HTTPException: 404, if ``sub`` has no ``app_users`` row.
     """
     repository: Repository = request.app.state.repository
     if not await repository.user_exists(sub):
-        raise HTTPException(status_code=404, detail=_USER_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=_USER_NOT_FOUND_DETAIL)
 
     follow_repository: FollowRepository = request.app.state.follow_repository
     edges = await follow_repository.list_followers(sub, limit=limit, offset=offset)
@@ -538,21 +494,21 @@ async def get_followers(
     return FollowListResponse(entries=entries, total=total)
 
 
-@router.get("/users/{sub}/following", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.get(USER_FOLLOWING_PATH, responses=NOT_FOUND_RESPONSES)
 async def get_following(
     sub: str,
     request: Request,
     claims: Annotated[TokenClaims, Depends(require_bearer)],
-    limit: Annotated[int, Query(ge=1, le=200)] = 50,
-    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=MAX_FOLLOWS_LIMIT)] = DEFAULT_FOLLOWS_LIMIT,
+    offset: Annotated[int, Query(ge=NO_OFFSET)] = NO_OFFSET,
 ) -> FollowListResponse:
-    """List the users ``sub`` follows, newest first. Not gated by ``is_public`` (see the module docstring).
+    """List the users ``sub`` follows, newest first. Not gated by ``is_public``.
 
     :raises fastapi.HTTPException: 404, if ``sub`` has no ``app_users`` row.
     """
     repository: Repository = request.app.state.repository
     if not await repository.user_exists(sub):
-        raise HTTPException(status_code=404, detail=_USER_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=_USER_NOT_FOUND_DETAIL)
 
     follow_repository: FollowRepository = request.app.state.follow_repository
     edges = await follow_repository.list_following(sub, limit=limit, offset=offset)
@@ -562,8 +518,6 @@ async def get_following(
 
 
 async def _follow_entry(request: Request, edge: FollowEdge) -> FollowListEntryResponse:
-    """Resolve one follow-list row's ``psn_account_id`` -- shown only if that *other* user's own profile is
-    public and linked, never derived from the requesting caller's own visibility."""
     profile_repository: ProfileRepository = request.app.state.profile_repository
     repository: Repository = request.app.state.repository
 
@@ -579,10 +533,7 @@ async def _follow_entry(request: Request, edge: FollowEdge) -> FollowListEntryRe
     )
 
 
-@router.get(
-    "/users/{sub}/library/genres",
-    responses={**BEARER_ERROR_RESPONSES, 403: FORBIDDEN_RESPONSE, 404: NOT_FOUND_RESPONSE},
-)
+@router.get(USER_LIBRARY_GENRES_PATH, responses=NOT_FOUND_RESPONSES)
 async def get_user_library_genres(
     sub: str, request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> LibraryGenresResponse:
@@ -592,26 +543,24 @@ async def get_user_library_genres(
     :raises fastapi.HTTPException: 404, if ``sub`` has no ``app_users`` row. 403, unless the caller is the
         owner or the target's profile is both public and ``show_library``.
     """
-    await _require_visible_section(request, sub, claims, "show_library")
+    await _require_visible_section(request, sub, claims, _library_shown)
 
     library_repository: LibraryRepository = request.app.state.library_repository
     genres = await library_repository.list_genres(sub)
     return LibraryGenresResponse(genres=genres)
 
 
-@router.get(
-    "/users/{sub}/library", responses={**BEARER_ERROR_RESPONSES, 403: FORBIDDEN_RESPONSE, 404: NOT_FOUND_RESPONSE}
-)
+@router.get(USER_LIBRARY_PATH, responses=NOT_FOUND_RESPONSES)
 async def get_user_library(
     sub: str,
     request: Request,
     claims: Annotated[TokenClaims, Depends(require_bearer)],
     q: Annotated[str | None, Query()] = None,
     genre: Annotated[str | None, Query()] = None,
-    sort: Annotated[LibrarySortField, Query()] = "title",
-    sort_dir: Annotated[Literal["asc", "desc"], Query(alias=SORT_DIR_PARAM)] = "asc",
-    limit: Annotated[int, Query(ge=1, le=100)] = 20,
-    offset: Annotated[int, Query(ge=0)] = 0,
+    sort: Annotated[LibrarySortField, Query()] = LibrarySortField.TITLE,
+    sort_dir: Annotated[SortDirection, Query(alias=SORT_DIR_PARAM)] = SortDirection.ASC,
+    limit: Annotated[int, Query(ge=1, le=MAX_LIBRARY_LIMIT)] = DEFAULT_LIBRARY_LIMIT,
+    offset: Annotated[int, Query(ge=NO_OFFSET)] = NO_OFFSET,
 ) -> ProfileLibraryPageResponse:
     """Return one page of ``sub``'s library, read-only -- same search/filter/sort/paging support as
     the caller's-own ``GET /library``.
@@ -619,7 +568,7 @@ async def get_user_library(
     :raises fastapi.HTTPException: 404, if ``sub`` has no ``app_users`` row. 403, unless the caller is the
         owner or the target's profile is both public and ``show_library``.
     """
-    await _require_visible_section(request, sub, claims, "show_library")
+    await _require_visible_section(request, sub, claims, _library_shown)
 
     library_repository: LibraryRepository = request.app.state.library_repository
     games, total = await library_repository.list_entries_with_enrichment(
@@ -649,9 +598,7 @@ async def get_user_library(
     )
 
 
-@router.get(
-    "/users/{sub}/collections", responses={**BEARER_ERROR_RESPONSES, 403: FORBIDDEN_RESPONSE, 404: NOT_FOUND_RESPONSE}
-)
+@router.get(USER_COLLECTIONS_PATH, responses=NOT_FOUND_RESPONSES)
 async def get_user_collections(
     sub: str, request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> list[ProfileDefinitionResponse]:
@@ -666,7 +613,7 @@ async def get_user_collections(
     :raises fastapi.HTTPException: 404, if ``sub`` has no ``app_users`` row. 403, unless the caller is the
         owner or the target's profile is both public and ``show_collections``.
     """
-    await _require_visible_section(request, sub, claims, "show_collections")
+    await _require_visible_section(request, sub, claims, _collections_shown)
 
     collections_repository: CollectionsRepository = request.app.state.collections_repository
     definitions = await collections_repository.list_definitions(sub)
@@ -684,24 +631,28 @@ async def get_user_collections(
     ]
 
 
-async def _require_visible_section(request: Request, sub: str, claims: TokenClaims, flag: str) -> None:
-    """Shared 404/403 gate for the library/collections passthrough routes.
+def _library_shown(settings: ProfileSettings) -> bool:
+    return settings.show_library
 
-    :param flag: ``"show_library"`` or ``"show_collections"``.
-    :raises fastapi.HTTPException: 404, if ``sub`` has no ``app_users`` row. 403, unless the caller is the
-        owner or the target's profile is public with ``flag`` enabled.
-    """
+
+def _collections_shown(settings: ProfileSettings) -> bool:
+    return settings.show_collections
+
+
+async def _require_visible_section(
+    request: Request, sub: str, claims: TokenClaims, shown: Callable[[ProfileSettings], bool]
+) -> None:
     repository: Repository = request.app.state.repository
     if not await repository.user_exists(sub):
-        raise HTTPException(status_code=404, detail=_USER_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=_USER_NOT_FOUND_DETAIL)
 
     if sub == claims.sub:
         return
 
     profile_repository: ProfileRepository = request.app.state.profile_repository
     settings = await profile_repository.get_settings(sub)
-    if not (settings.is_public and getattr(settings, flag)):
-        raise HTTPException(status_code=403, detail="This section of the user's profile is not public.")
+    if not (settings.is_public and shown(settings)):
+        raise HTTPException(status_code=HTTPStatus.FORBIDDEN, detail=SECTION_NOT_PUBLIC_DETAIL)
 
 
 def _link_response(link: ProfileLink) -> ProfileLinkResponse:

@@ -1,12 +1,15 @@
-"""An in-memory ``account_action_log`` for route tests: records every row with its outcome, and can be told
-to fail the write that starts a row or the one that marks its outcome."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from curator.audit.repository import OUTCOME_COMPLETED, OUTCOME_FAILED, OUTCOME_STARTED, AccountActionLogEntry
+from curator.audit.repository import (
+    NOT_STARTED_MESSAGE,
+    OUTCOME_COMPLETED,
+    OUTCOME_FAILED,
+    OUTCOME_STARTED,
+    AccountActionLogEntry,
+)
 
 
 @dataclass
@@ -40,7 +43,7 @@ class RecordingAuditRepository:
             raise self.finish_error
         row = self.rows[int(log_id)]
         if row.outcome != OUTCOME_STARTED:
-            raise RuntimeError(f"row {log_id} was not a started row")
+            raise RuntimeError(NOT_STARTED_MESSAGE.format(log_id))
         row.outcome = outcome
         if detail is not None:
             row.detail = detail
@@ -70,10 +73,8 @@ class RecordingAuditRepository:
 
     @property
     def entries(self) -> list[tuple[str, str, str | None]]:
-        """The completed rows, as ``(identity_sub, action, detail)``."""
         return [(row.identity_sub, row.action, row.detail) for row in self.rows if row.outcome == OUTCOME_COMPLETED]
 
     @property
     def outcomes(self) -> list[tuple[str, str]]:
-        """Every row's ``(action, outcome)``, in write order."""
         return [(row.action, row.outcome) for row in self.rows]

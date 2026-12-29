@@ -1,5 +1,3 @@
-"""Tests for TokenCrypto, using real AES-256-GCM keys (no mocking of the cryptography library)."""
-
 from __future__ import annotations
 
 import base64
@@ -9,28 +7,38 @@ import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from curator.persistence.config import ConfigError
-from curator.persistence.crypto import SCHEME_AES_GCM_V1, TOKEN_KEY_ENV, InvalidToken, TokenCrypto
-from test_values import lowercase_token, new_opaque_token
-
-NONCE_SIZE_BYTES = 12
-TAG_SIZE_BYTES = 16
-KEY_SIZE_BYTES = 32
-SCHEME_SIZE_BYTES = 1
-UNVERSIONED_FRAMING_OVERHEAD_BYTES = NONCE_SIZE_BYTES + TAG_SIZE_BYTES
-VERSIONED_FRAMING_OVERHEAD_BYTES = SCHEME_SIZE_BYTES + UNVERSIONED_FRAMING_OVERHEAD_BYTES
-
-NON_COLLIDING_FIRST_NONCE_BYTE = 0x00
-
-DOTNET_GENERATED_KEY = "m5zFCu2PmtB-58aRqME3ylgoFnBxzcCB0JcWvqCkeYc="
-DOTNET_GENERATED_UNVERSIONED_TOKEN_BASE64 = (
-    "4mmoUfQvAYZ0hpHteWDhljj9hZQWpM86WLxUUVVxzXcPcESEMwQK4rFiyBWN4Bvr6yPjPA5Srqse5Ano"
-    "+Zwhyz/idtsI9V/dnwLj/1zbkVVh0JcYIr4pf5oqftuK6y75LKxyPsRfJE4NKw=="
+from curator.persistence.crypto import (
+    AUTHENTICATION_FAILED_MESSAGE,
+    BASE64_PADDING,
+    INVALID_KEY_MESSAGE,
+    KEY_SIZE_BYTES,
+    KEY_SIZE_MESSAGE,
+    MISSING_KEY_MESSAGE,
+    NONCE_SIZE_BYTES,
+    SCHEME_AES_GCM_V1,
+    TOKEN_KEY_ENV,
+    TOO_SHORT_MESSAGE,
+    UNVERSIONED_OVERHEAD_BYTES,
+    VERSIONED_OVERHEAD_BYTES,
+    InvalidToken,
+    TokenCrypto,
 )
-DOTNET_GENERATED_VERSIONED_TOKEN_BASE64 = (
-    "ATfDtPHIbTRG5gSKhOUWEcqlvHMi8OG8RgAgdbWaMm8gIv7EyZQADsFLt4Y//d2UrLr1yyTh2u75Phee"
-    "uxNJGwOZ4NBwi6a8rS1LBouTXYP5Uhb8jr9e6qBhkk+o20caug96SpIcnBffqyQ="
+from curator.testing.dotenv import BARE_LINE, InMemoryDotenv, MissingDotenv
+from curator.testing.dotnet_blobs import (
+    DOTNET_KEY,
+    DOTNET_PLAINTEXT,
+    DOTNET_UNVERSIONED_BLOB_BASE64,
+    DOTNET_VERSIONED_BLOB_BASE64,
 )
-DOTNET_GENERATED_PLAINTEXT = '{"refresh_token": "sample-refresh-token-value", "scope": "psn:mobile.v2.core"}'
+from curator.testing.generated import (
+    new_opaque_token,
+    new_punctuation_byte_outside_base64,
+    new_whitespace_byte,
+)
+from curator.testing.message_patterns import exactly
+
+NON_COLLIDING_FIRST_NONCE_BYTE = 0
+ONE_BIT = 1
 
 
 def new_secret() -> bytes:
@@ -45,24 +53,30 @@ def to_base64url(raw_key: bytes) -> bytes:
     return base64.urlsafe_b64encode(raw_key)
 
 
+def key_with_first_character(replacement: int) -> bytes:
+    _, *rest = TokenCrypto.generate_key()
+    return bytes([replacement, *rest])
+
+
+def tampered(token: bytes) -> bytes:
+    *body, last = token
+    return bytes([*body, last ^ ONE_BIT])
+
+
 def prepend_scheme_byte(scheme: int, unversioned: bytes) -> bytes:
     return bytes([scheme]) + unversioned
 
 
 def unversioned_token(raw_key: bytes, plaintext: bytes, first_nonce_byte: int) -> bytes:
-    """Build a token in the pre-scheme-byte framing, pinning the nonce's first byte.
-
-    Mirrors ``TokenCryptoTests.UnversionedToken`` so both runtimes prove the collision case the same way.
-    """
-    nonce = bytes([first_nonce_byte]) + os.urandom(NONCE_SIZE_BYTES - 1)
+    _, *rest = os.urandom(NONCE_SIZE_BYTES)
+    nonce = bytes([first_nonce_byte, *rest])
     return nonce + AESGCM(raw_key).encrypt(nonce, plaintext, None)
 
 
 def test_encrypt_decrypt_round_trip():
-    key = TokenCrypto.generate_key()
-    crypto = TokenCrypto(key)
-
+    crypto = TokenCrypto(TokenCrypto.generate_key())
     plaintext = new_secret()
+
     encrypted = crypto.encrypt(plaintext)
 
     assert encrypted != plaintext
@@ -70,101 +84,123 @@ def test_encrypt_decrypt_round_trip():
 
 
 def test_decrypt_wrong_key_raises_invalid_token():
-    crypto_a = TokenCrypto(TokenCrypto.generate_key())
-    crypto_b = TokenCrypto(TokenCrypto.generate_key())
+    encrypted = TokenCrypto(TokenCrypto.generate_key()).encrypt(new_secret())
+    other_crypto = TokenCrypto(TokenCrypto.generate_key())
 
-    encrypted = crypto_a.encrypt(new_secret())
+    with pytest.raises(InvalidToken) as refused:
+        other_crypto.decrypt(encrypted)
 
-    with pytest.raises(InvalidToken):
-        crypto_b.decrypt(encrypted)
+    assert str(refused.value) == AUTHENTICATION_FAILED_MESSAGE
 
 
-@pytest.mark.parametrize("stray", [b"\n", b" ", b"!"])
-def test_a_key_carrying_a_stray_character_is_rejected_rather_than_silently_accepted(stray: bytes):
-    """The stray replaces a character rather than being inserted, so the key stays a valid base64 length
-    and the alphabet check is what rejects it -- not the length check."""
-    key = TokenCrypto.generate_key()
-    with_a_stray_character = key[:8] + stray + key[9:]
+def test_a_key_carrying_whitespace_is_rejected_rather_than_silently_accepted():
+    key = key_with_first_character(new_whitespace_byte())
 
-    with pytest.raises(ValueError, match="not valid base64url"):
-        TokenCrypto(with_a_stray_character)
+    with pytest.raises(ValueError, match=exactly(INVALID_KEY_MESSAGE)):
+        TokenCrypto(key)
+
+
+def test_a_key_carrying_a_character_outside_base64_is_rejected_rather_than_silently_accepted():
+    key = key_with_first_character(new_punctuation_byte_outside_base64())
+
+    with pytest.raises(ValueError, match=exactly(INVALID_KEY_MESSAGE)):
+        TokenCrypto(key)
 
 
 def test_an_unpadded_key_decodes_to_the_same_bytes_the_padded_form_does():
-    """The .NET port pads before decoding, so rejecting an unpadded key here would strand a deployment on
-    whichever runtime is stricter. Both accept it, and both must land on the same 32 bytes."""
     padded = TokenCrypto.generate_key()
-    unpadded = padded.rstrip(b"=")
-
+    unpadded = padded.rstrip(BASE64_PADDING)
     plaintext = new_secret()
+
     assert TokenCrypto(unpadded).decrypt(TokenCrypto(padded).encrypt(plaintext)) == plaintext
 
 
 def test_a_key_one_character_past_a_multiple_of_four_is_rejected():
-    """No base64 string has this length, and the .NET port rejects it too rather than padding it to a
-    length that decodes."""
-    over_padded = TokenCrypto.generate_key() + b"="
+    over_padded = TokenCrypto.generate_key() + BASE64_PADDING
 
-    with pytest.raises(ValueError, match="not valid base64url"):
+    with pytest.raises(ValueError, match=exactly(INVALID_KEY_MESSAGE)):
         TokenCrypto(over_padded)
+
+
+def test_a_key_that_decodes_to_another_size_is_rejected():
+    short_key = to_base64url(os.urandom(NONCE_SIZE_BYTES))
+
+    with pytest.raises(
+        ValueError, match=exactly(KEY_SIZE_MESSAGE.format(expected=KEY_SIZE_BYTES, actual=NONCE_SIZE_BYTES))
+    ):
+        TokenCrypto(short_key)
 
 
 def test_decrypt_too_short_raises_invalid_token():
     crypto = TokenCrypto(TokenCrypto.generate_key())
+    too_short = os.urandom(NONCE_SIZE_BYTES)
 
-    too_short = lowercase_token(NONCE_SIZE_BYTES).encode()
-
-    with pytest.raises(InvalidToken):
+    with pytest.raises(InvalidToken) as refused:
         crypto.decrypt(too_short)
 
+    assert str(refused.value) == TOO_SHORT_MESSAGE
 
-def test_decrypt_tampered_ciphertext_raises_invalid_token():
+
+def test_decrypt_tampered_unversioned_token_raises_invalid_token():
+    raw_key = new_raw_key()
+    crypto = TokenCrypto(to_base64url(raw_key))
+    token = tampered(unversioned_token(raw_key, new_secret(), NON_COLLIDING_FIRST_NONCE_BYTE))
+
+    with pytest.raises(InvalidToken) as refused:
+        crypto.decrypt(token)
+
+    assert str(refused.value) == AUTHENTICATION_FAILED_MESSAGE
+
+
+def test_decrypt_tampered_versioned_token_raises_invalid_token():
     crypto = TokenCrypto(TokenCrypto.generate_key())
-    encrypted = bytearray(crypto.encrypt(new_secret()))
-    encrypted[-1] ^= 0xFF
+    token = tampered(crypto.encrypt(new_secret()))
 
-    with pytest.raises(InvalidToken):
-        crypto.decrypt(bytes(encrypted))
+    with pytest.raises(InvalidToken) as refused:
+        crypto.decrypt(token)
+
+    assert str(refused.value) == AUTHENTICATION_FAILED_MESSAGE
 
 
-def test_from_config_prefers_explicit_key():
+def test_from_config_prefers_explicit_key(monkeypatch):
     explicit_key = TokenCrypto.generate_key()
-    crypto = TokenCrypto.from_config(explicit_key.decode())
+    monkeypatch.setenv(TOKEN_KEY_ENV, TokenCrypto.generate_key().decode())
     plaintext = new_secret()
 
-    encrypted = crypto.encrypt(plaintext)
-    assert crypto.decrypt(encrypted) == plaintext
+    crypto = TokenCrypto.from_config(explicit_key.decode())
+
+    assert TokenCrypto(explicit_key).decrypt(crypto.encrypt(plaintext)) == plaintext
 
 
-def test_from_config_reads_env_var(monkeypatch, tmp_path):
+def test_from_config_reads_env_var(monkeypatch):
     key = TokenCrypto.generate_key()
     monkeypatch.setenv(TOKEN_KEY_ENV, key.decode())
     plaintext = new_secret()
 
-    crypto = TokenCrypto.from_config(dotenv_path=tmp_path / lowercase_token())
+    crypto = TokenCrypto.from_config(dotenv_file=MissingDotenv())
 
-    encrypted = crypto.encrypt(plaintext)
-    assert crypto.decrypt(encrypted) == plaintext
+    assert TokenCrypto(key).decrypt(crypto.encrypt(plaintext)) == plaintext
 
 
-def test_from_config_reads_dotenv(monkeypatch, tmp_path):
+def test_from_config_reads_dotenv(monkeypatch):
     monkeypatch.delenv(TOKEN_KEY_ENV, raising=False)
     key = TokenCrypto.generate_key()
-    dotenv = tmp_path / lowercase_token()
-    dotenv.write_text(f"{TOKEN_KEY_ENV}={key.decode()}")
+    dotenv = InMemoryDotenv(BARE_LINE.format(TOKEN_KEY_ENV, key.decode()))
     plaintext = new_secret()
 
-    crypto = TokenCrypto.from_config(dotenv_path=dotenv)
+    crypto = TokenCrypto.from_config(dotenv_file=dotenv)
 
-    encrypted = crypto.encrypt(plaintext)
-    assert crypto.decrypt(encrypted) == plaintext
+    assert TokenCrypto(key).decrypt(crypto.encrypt(plaintext)) == plaintext
 
 
-def test_from_config_missing_raises_config_error(monkeypatch, tmp_path):
+def test_from_config_missing_raises_config_error(monkeypatch):
     monkeypatch.delenv(TOKEN_KEY_ENV, raising=False)
-    dotenv_path = tmp_path / lowercase_token()
-    with pytest.raises(ConfigError):
-        TokenCrypto.from_config(dotenv_path=dotenv_path)
+    dotenv_file = MissingDotenv()
+
+    with pytest.raises(ConfigError) as refused:
+        TokenCrypto.from_config(dotenv_file=dotenv_file)
+
+    assert str(refused.value) == MISSING_KEY_MESSAGE.format(name=TOKEN_KEY_ENV)
 
 
 def test_decrypt_reads_a_versioned_token_when_the_scheme_byte_leads_the_unversioned_framing():
@@ -186,37 +222,18 @@ def test_decrypt_still_reads_an_unversioned_token_when_its_first_nonce_byte_coll
 
     colliding = unversioned_token(raw_key, plaintext, SCHEME_AES_GCM_V1)
 
-    assert colliding[0] == SCHEME_AES_GCM_V1
     assert crypto.decrypt(colliding) == plaintext
 
 
 def test_decrypt_still_reads_the_shortest_possible_unversioned_token_that_collides_with_the_scheme_byte():
-    """The 28-byte boundary: an empty plaintext is one byte too short to be a versioned token.
-
-    A cross-port parity pin, not a discrimination proof. Python reaches the right answer either way --
-    ``AESGCM.decrypt`` raises ``InvalidTag`` at every undersized length, so the probe's own catch absorbs a
-    mis-sliced body. Its .NET twin, ``TokenCryptoTests
-    .Decrypt_StillReadsTheShortestUnversionedToken_WhenItsFirstNonceByteCollidesWithTheSchemeByte``, is the
-    one that discriminates: ``TokenCrypto.DecryptNonceCiphertextTag`` slices the tag explicitly and throws
-    ``ArgumentOutOfRangeException`` -- not a ``CryptographicException``, so no caller catches it.
-    """
     raw_key = new_raw_key()
     crypto = TokenCrypto(to_base64url(raw_key))
+    nothing = b""
 
-    colliding = unversioned_token(raw_key, b"", SCHEME_AES_GCM_V1)
+    colliding = unversioned_token(raw_key, nothing, SCHEME_AES_GCM_V1)
 
-    assert len(colliding) == UNVERSIONED_FRAMING_OVERHEAD_BYTES
-    assert colliding[0] == SCHEME_AES_GCM_V1
-    assert crypto.decrypt(colliding) == b""
-
-
-def test_decrypt_tampered_versioned_token_raises_invalid_token():
-    crypto = TokenCrypto(TokenCrypto.generate_key())
-    versioned = bytearray(crypto.encrypt(new_secret()))
-    versioned[-1] ^= 0xFF
-
-    with pytest.raises(InvalidToken):
-        crypto.decrypt(bytes(versioned))
+    assert len(colliding) == UNVERSIONED_OVERHEAD_BYTES
+    assert crypto.decrypt(colliding) == nothing
 
 
 def test_encrypt_writes_the_versioned_framing_led_by_the_scheme_byte():
@@ -225,21 +242,21 @@ def test_encrypt_writes_the_versioned_framing_led_by_the_scheme_byte():
 
     token = crypto.encrypt(plaintext)
 
-    assert len(token) == len(plaintext) + VERSIONED_FRAMING_OVERHEAD_BYTES
-    assert token[0] == SCHEME_AES_GCM_V1
+    assert len(token) == len(plaintext) + VERSIONED_OVERHEAD_BYTES
+    assert token.startswith(bytes([SCHEME_AES_GCM_V1]))
 
 
 def test_decrypt_reads_an_unversioned_token_encrypted_by_functions_dotnet_token_crypto():
-    crypto = TokenCrypto(DOTNET_GENERATED_KEY.encode())
+    crypto = TokenCrypto(DOTNET_KEY.encode())
 
-    plaintext = crypto.decrypt(base64.b64decode(DOTNET_GENERATED_UNVERSIONED_TOKEN_BASE64))
+    plaintext = crypto.decrypt(base64.b64decode(DOTNET_UNVERSIONED_BLOB_BASE64))
 
-    assert plaintext.decode() == DOTNET_GENERATED_PLAINTEXT
+    assert plaintext.decode() == DOTNET_PLAINTEXT
 
 
 def test_decrypt_reads_a_versioned_token_encrypted_by_functions_dotnet_token_crypto():
-    crypto = TokenCrypto(DOTNET_GENERATED_KEY.encode())
+    crypto = TokenCrypto(DOTNET_KEY.encode())
 
-    plaintext = crypto.decrypt(base64.b64decode(DOTNET_GENERATED_VERSIONED_TOKEN_BASE64))
+    plaintext = crypto.decrypt(base64.b64decode(DOTNET_VERSIONED_BLOB_BASE64))
 
-    assert plaintext.decode() == DOTNET_GENERATED_PLAINTEXT
+    assert plaintext.decode() == DOTNET_PLAINTEXT

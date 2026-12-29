@@ -1,29 +1,24 @@
-"""Every other route in Curator sits behind ``require_bearer`` (see ``curator.deps``'s module docstring).
-``GET /public/collections/{share_slug}`` is the deliberate, narrow exception WP4 introduces: a collection's
-owner can turn on sharing (``PUT /collections/{id}/visibility``, ``curator.collections_routes``) and hand
-out a link that works for someone who has never signed in to Curator at all -- the whole point of a share
-link.
-"""
-
 from __future__ import annotations
+
+from http import HTTPStatus
+from typing import Final
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from curator.collections.repository import CollectionItem, CollectionsRepository
-from curator.openapi_responses import NOT_FOUND_RESPONSE
+from curator.openapi_responses import NOT_FOUND_RESPONSE, OpenApiResponses
 
-router = APIRouter(prefix="/public/collections", tags=["public-collections"])
+PUBLIC_COLLECTIONS_TAG: Final = "public-collections"
+PUBLIC_COLLECTIONS_SHARE_PATH: Final = "/public/collections/{share_slug}"
+
+router = APIRouter(tags=[PUBLIC_COLLECTIONS_TAG])
+
+SHARED_COLLECTION_RESPONSES: Final[OpenApiResponses] = {HTTPStatus.NOT_FOUND: NOT_FOUND_RESPONSE}
+COLLECTION_NOT_FOUND_DETAIL: Final = "Collection not found."
 
 
 class CollectionItemResponse(BaseModel):
-    """One member of a shared collection. Same shape as ``curator.collections_routes
-    .CollectionItemResponse`` -- duplicated rather than imported (that one is module-internal, prefixed
-    with the assumption only ``collections_routes`` itself builds it), matching how this codebase already
-    duplicates small per-module helpers (e.g. ``_parse_retry_after`` in both provider enrichment clients)
-    rather than reach across modules for something this small.
-    """
-
     game_id: str
     rank: int
     title: str
@@ -54,13 +49,6 @@ def _to_item_response(item: CollectionItem) -> CollectionItemResponse:
 
 
 class PublicCollectionResponse(BaseModel):
-    """The ``GET /public/collections/{share_slug}`` response body.
-
-    Deliberately narrower than the owner-facing ``DefinitionDetailResponse``: no ``console_id``,
-    ``genre_filter``, or the other authoring-provenance fields -- an anonymous viewer sees the finished
-    list, not how it was built, matching how the module docstring frames what a share link is for.
-    """
-
     definition_id: str
     name: str
     description: str | None
@@ -68,7 +56,7 @@ class PublicCollectionResponse(BaseModel):
     items: list[CollectionItemResponse]
 
 
-@router.get("/{share_slug}", responses={404: NOT_FOUND_RESPONSE})
+@router.get(PUBLIC_COLLECTIONS_SHARE_PATH, responses=SHARED_COLLECTION_RESPONSES)
 async def get_public_collection(request: Request, share_slug: str) -> PublicCollectionResponse:
     """Return a shared collection by its public link -- no ``Authorization`` header, no caller identity.
 
@@ -78,7 +66,7 @@ async def get_public_collection(request: Request, share_slug: str) -> PublicColl
     collections_repository: CollectionsRepository = request.app.state.collections_repository
     definition = await collections_repository.get_definition_by_share_slug(share_slug)
     if definition is None:
-        raise HTTPException(status_code=404, detail="Collection not found.")
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=COLLECTION_NOT_FOUND_DETAIL)
 
     items = await collections_repository.list_definition_items(definition.definition_id)
     return PublicCollectionResponse(

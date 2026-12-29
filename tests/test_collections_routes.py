@@ -1,5 +1,3 @@
-"""Tests for POST /collections/preview, using create_app() with fake CatalogRepository/CollectionOrchestrator."""
-
 from __future__ import annotations
 
 import uuid
@@ -30,8 +28,9 @@ from curator.collections.filter_predicate import (
     TierIn,
     predicate_to_dict,
 )
-from curator.collections.game_candidate import DEFAULT_SIZE, MEASURED_SIZE, GameCandidate
+from curator.collections.game_candidate import GameCandidate, SizeSource
 from curator.collections.repository import (
+    FIRST_RANK,
     VISIBILITY_PRIVATE,
     VISIBILITY_PUBLIC,
     CollectionDefinition,
@@ -40,6 +39,8 @@ from curator.collections.repository import (
 )
 from curator.collections.sort_order import COMPOSITE_DESC
 from curator.collections_routes import (
+    GAME_IDS_NOT_UUIDS_DETAIL,
+    MAX_PAGE_LIMIT,
     CollectionItemsPageResponse,
     CollectionPreviewResponse,
     CollectionRunResponse,
@@ -50,22 +51,14 @@ from curator.collections_routes import (
     SaveDefinitionRequest,
     UpdateDefinitionRequest,
     VisibilityUpdateRequest,
+    duplicate_name_detail,
+    unknown_game_ids_detail,
 )
+from curator.openapi_responses import error_detail
 from curator.persistence.crypto import TokenCrypto
-from curator.psn.title_platform import PS5
-from curator.query_params import LIMIT_PARAM, OFFSET_PARAM, SORT_PARAM
-from test_routes import (
-    FakeAgentFactory,
-    FakeRepository,
-    FakeTokenValidator,
-    _bearer,
-    _claims,
-    _make_settings,
-    _path,
-    _seed_link,
-)
-from test_trophy_routes import FakeTrophyClient, FakeTrophyClientFactory
-from test_values import (
+from curator.psn.title_platform import ConsolePlatform
+from curator.query_params import LIMIT_PARAM, NO_OFFSET, OFFSET_PARAM, SEARCH_PARAM, SORT_PARAM
+from curator.testing.generated import (
     lowercase_token,
     new_console_id,
     new_cover_image_url,
@@ -83,6 +76,17 @@ from test_values import (
     new_size_gb,
     new_small_count,
 )
+from test_routes import (
+    FakeAgentFactory,
+    FakeRepository,
+    FakeTokenValidator,
+    _bearer,
+    _claims,
+    _make_settings,
+    _path,
+    _seed_link,
+)
+from test_trophy_routes import FakeTrophyClient, FakeTrophyClientFactory
 
 
 def _spec(**fields: object) -> dict[str, object]:
@@ -238,11 +242,11 @@ class FakeCollectionsRepository:
                 cover_image_url=self.cover_image_url,
                 owner_has_access=True,
             )
-            for rank, game_id in enumerate(self.items.get(definition_id, ()), start=1)
+            for rank, game_id in enumerate(self.items.get(definition_id, ()), start=FIRST_RANK)
         ]
 
     async def list_definition_items_page(
-        self, definition_id, *, search=None, genre=None, sort=None, sort_dir=None, limit, offset=0
+        self, definition_id, *, search=None, genre=None, sort=None, sort_dir=None, limit, offset=NO_OFFSET
     ):
         items = await self.list_definition_items(definition_id)
         if search:
@@ -352,11 +356,11 @@ def _console(console_id: str) -> UserConsole:
     return UserConsole(
         console_id=console_id,
         name=new_game_title(),
-        platform=PS5,
+        platform=ConsolePlatform.PS5,
         raw_capacity_gb=new_size_gb(),
         update_buffer_gb=new_size_gb(),
         routing_genres=(),
-        fill_order=0,
+        fill_order=new_small_count(),
     )
 
 
@@ -392,7 +396,7 @@ def test_orchestrator_value_error_becomes_400():
     )
 
     assert response.status_code == HTTPStatus.BAD_REQUEST
-    assert error_message in response.json()["detail"]
+    assert error_detail(response.json()) == error_message
 
 
 def test_returns_generated_candidates():
@@ -443,8 +447,6 @@ def test_preview_reports_an_ignored_completion_floor_and_the_silently_dropped_co
 
 
 def test_preview_caps_both_lists_and_reports_their_real_totals():
-    """The whole result is generated; only the body is capped. An ADVENTURE filter previously
-    serialised 878 games into one response and the client rendered every one of them."""
     limit = new_small_count()
     included = _candidates(limit + new_small_count())
     excluded = _candidates(limit + new_small_count())
@@ -467,12 +469,6 @@ def test_preview_caps_both_lists_and_reports_their_real_totals():
 
 
 def test_preview_returns_every_included_id_even_when_the_body_is_capped():
-    """Capping the display must not truncate what a save stores.
-
-    ``POST /collections`` takes membership as a list of ids, and preview persists nothing, so this
-    response is the only place the complete set exists. Paging the objects while paging the ids too
-    would turn a presentational change into silent data loss on save.
-    """
     limit = new_small_count()
     included = _candidates(limit + new_small_count())
     result = CollectionResult(included=included, excluded=(), used_gb=None)
@@ -492,7 +488,6 @@ def test_preview_returns_every_included_id_even_when_the_body_is_capped():
 
 
 def test_preview_offset_pages_both_lists_together():
-    """One offset drives both lists, which is what makes a single pager control meaningful over the pair."""
     count = new_small_count()
     limit_past_the_last_row = new_small_count() + 1
     included = _candidates(count)
@@ -515,22 +510,20 @@ def test_preview_offset_pages_both_lists_together():
 
 
 def test_preview_says_where_each_size_came_from():
-    """A bare size_gb cannot tell a client whether 20 GB is a figure somebody measured or the flat
-    fallback standing in for one, and only the latter is worth prompting its owner about."""
-    measured_candidate = _candidate(size_source=MEASURED_SIZE)
-    unknown_candidate = _candidate(size_source=DEFAULT_SIZE)
+    measured_candidate = _candidate(size_source=SizeSource.MEASURED)
+    unknown_candidate = _candidate(size_source=SizeSource.DEFAULT)
     result = CollectionResult(included=(measured_candidate, unknown_candidate), excluded=(), used_gb=None)
     client, validator = _build(FakeOrchestrator(result=result))
 
     body = CollectionPreviewResponse.model_validate(
         client.post(
-            _path(client, collections_routes.preview_collection) + "",
+            _path(client, collections_routes.preview_collection),
             json=_spec(kind=FILTER_LIST_KIND),
             headers=_bearer_for(validator, new_identity_sub()),
         ).json()
     )
 
-    assert [game.size_source for game in body.included] == [MEASURED_SIZE, DEFAULT_SIZE]
+    assert [game.size_source for game in body.included] == [SizeSource.MEASURED, SizeSource.DEFAULT]
 
 
 def test_preview_rejects_a_page_size_above_the_ceiling():
@@ -538,7 +531,7 @@ def test_preview_rejects_a_page_size_above_the_ceiling():
 
     response = client.post(
         _path(client, collections_routes.preview_collection),
-        params={LIMIT_PARAM: 101},
+        params={LIMIT_PARAM: MAX_PAGE_LIMIT + 1},
         json=_spec(kind=FILTER_LIST_KIND),
         headers=_bearer_for(validator, new_identity_sub()),
     )
@@ -552,7 +545,7 @@ def test_preview_renders_a_tier_less_game_as_null_not_empty_string():
 
     body = CollectionPreviewResponse.model_validate(
         client.post(
-            _path(client, collections_routes.preview_collection) + "",
+            _path(client, collections_routes.preview_collection),
             json=_spec(kind=FILTER_LIST_KIND),
             headers=_bearer_for(validator, new_identity_sub()),
         ).json()
@@ -608,13 +601,6 @@ def test_preview_response_includes_percent_completed():
 
 
 def test_preview_never_resolves_trophy_completion_at_request_time():
-    """A preview must not touch PSN. Completion is read from each candidate row.
-
-    Before ``0015_library_entries_trophy_progress.sql`` this route fetched the caller's whole library and
-    fuzzy-matched every game against their trophy titles on every request -- measured at ~38s for a
-    411-game library, on the event loop. The percentage is now persisted, so the route hands the
-    orchestrator nothing and the row's own value stands.
-    """
     caller_sub = new_identity_sub()
     repository = FakeRepository()
     crypto = TokenCrypto(TokenCrypto.generate_key())
@@ -711,7 +697,7 @@ def test_save_definition_persists_and_returns_it():
     body = DefinitionResponse.model_validate(response.json())
     assert body.name == name
     assert body.genre_filter == [genre]
-    assert len(collections_repository.definitions) == 1
+    assert list(collections_repository.definitions) == [body.definition_id]
 
 
 def test_save_definition_rejects_a_console_the_caller_does_not_own():
@@ -726,7 +712,7 @@ def test_save_definition_rejects_a_console_the_caller_does_not_own():
     )
 
     assert response.status_code == HTTPStatus.BAD_REQUEST
-    assert response.json()["detail"] == collections_routes.unknown_console_detail(unowned_console_id)
+    assert error_detail(response.json()) == collections_routes.unknown_console_detail(unowned_console_id)
     assert collections_repository.definitions == {}
 
 
@@ -742,7 +728,7 @@ def test_save_definition_rejects_an_exclude_installed_on_console_the_caller_does
     )
 
     assert response.status_code == HTTPStatus.BAD_REQUEST
-    assert response.json()["detail"] == collections_routes.unknown_excluded_consoles_detail([unowned_console_id])
+    assert error_detail(response.json()) == collections_routes.unknown_excluded_consoles_detail([unowned_console_id])
     assert collections_repository.definitions == {}
 
 
@@ -812,7 +798,7 @@ def test_save_definition_duplicate_name_returns_409():
     )
 
     assert response.status_code == HTTPStatus.CONFLICT
-    assert taken_name in response.json()["detail"]
+    assert error_detail(response.json()) == duplicate_name_detail(taken_name)
 
 
 def test_list_definitions_scopes_to_caller():
@@ -828,8 +814,7 @@ def test_list_definitions_scopes_to_caller():
 
     assert response.status_code == HTTPStatus.OK
     body = _DEFINITION_LIST.validate_python(response.json())
-    assert len(body) == 1
-    assert body[0].definition_id == definition_a.definition_id
+    assert [definition.definition_id for definition in body] == [definition_a.definition_id]
 
 
 def test_save_definition_stores_the_supplied_game_ids():
@@ -922,7 +907,7 @@ def test_save_definition_rejects_an_unknown_game_id():
     )
 
     assert response.status_code == HTTPStatus.BAD_REQUEST
-    assert unknown_game_id in response.json()["detail"]
+    assert error_detail(response.json()) == unknown_game_ids_detail([unknown_game_id])
     assert collections_repository.definitions == {}
 
 
@@ -938,7 +923,7 @@ def test_save_definition_rejects_a_malformed_game_id_as_400_not_500():
     )
 
     assert response.status_code == HTTPStatus.BAD_REQUEST
-    assert "UUID" in response.json()["detail"]
+    assert error_detail(response.json()) == GAME_IDS_NOT_UUIDS_DETAIL
 
 
 def test_save_definition_lower_cases_game_ids_before_validating_them():
@@ -996,7 +981,7 @@ def test_get_definition_items_returns_a_page_and_the_total():
     assert response.status_code == HTTPStatus.OK
     body = CollectionItemsPageResponse.model_validate(response.json())
     assert [item.game_id for item in body.items] == list(game_ids[offset : offset + limit])
-    assert body.total == len(game_ids), "total counts the whole collection, not the page"
+    assert body.total == len(game_ids)
 
 
 def test_get_definition_items_filters_by_title():
@@ -1009,7 +994,7 @@ def test_get_definition_items_filters_by_title():
 
     response = client.get(
         _path(client, collections_routes.get_definition_items, definition_id=definition.definition_id),
-        params={"q": second_game_id},
+        params={SEARCH_PARAM: second_game_id},
         headers=_bearer_for(validator, owner_sub),
     )
 
@@ -1462,15 +1447,12 @@ def test_run_definition_generates_and_persists():
     body = CollectionRunResponse.model_validate(response.json())
     assert body.run_id == collections_repository.run_id
     assert body.included[0].game_id == candidate.game_id
-    assert len(collections_repository.saved_runs) == 1
+    [(saved_sub, saved_definition_id, _, saved_included, _)] = collections_repository.saved_runs
+    assert (saved_sub, saved_definition_id, saved_included) == (owner_sub, definition.definition_id, [candidate])
     assert orchestrator.generate_calls[0][1].genre_filter == (genre,)
 
 
 def test_run_caps_the_response_but_still_persists_every_result():
-    """The cap is presentational. Truncating what `save_run` stores would silently discard run history,
-    which is the opposite of what bounding the response body is for -- and would foreclose ever serving
-    later pages from the stored run.
-    """
     owner_sub = new_identity_sub()
     definition = _definition(identity_sub=owner_sub)
     limit = new_small_count()

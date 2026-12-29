@@ -1,56 +1,53 @@
 from __future__ import annotations
 
+from http import HTTPStatus
 from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from curator.collections.repository import (
-    STORAGE_KIND_M2,
-    STORAGE_KIND_USB,
-    CollectionsRepository,
-    StorageDevice,
-    StorageDeviceKind,
-    storage_device_kind,
-)
+from curator.collections.repository import CollectionsRepository, StorageDevice, StorageDeviceKind, storage_device_kind
+from curator.collections_routes import unknown_console_detail
 from curator.deps import require_bearer
-from curator.openapi_responses import BAD_REQUEST_RESPONSE, BEARER_ERROR_RESPONSES, NOT_FOUND_RESPONSE
+from curator.openapi_responses import (
+    BAD_REQUEST_OR_NOT_FOUND_RESPONSES,
+    BAD_REQUEST_RESPONSES,
+    BEARER_ERROR_RESPONSES,
+    NOT_FOUND_RESPONSES,
+)
 from curator.token_validation import TokenClaims
 
-router = APIRouter(prefix="/storage-devices", tags=["storage-devices"])
+STORAGE_DEVICES_TAG: Final = "storage-devices"
+STORAGE_DEVICES_PATH: Final = "/storage-devices"
+STORAGE_DEVICE_PATH: Final = STORAGE_DEVICES_PATH + "/{device_id}"
+ATTACH_PATH: Final = STORAGE_DEVICE_PATH + "/attach"
+ATTACH_TO_CONSOLE_PATH: Final = ATTACH_PATH + "/{console_id}"
+INSTALLS_PATH: Final = STORAGE_DEVICE_PATH + "/installs"
+INSTALL_PATH: Final = INSTALLS_PATH + "/{game_id}"
+
+router = APIRouter(tags=[STORAGE_DEVICES_TAG])
+
+NO_BUFFER_GB: Final = 0.0
 
 STORAGE_DEVICE_NOT_FOUND_DETAIL: Final = "Storage device not found."
-INVALID_STORAGE_DEVICE_KIND_DETAIL: Final = f'kind must be "{STORAGE_KIND_M2}" or "{STORAGE_KIND_USB}".'
-
-
-def unknown_console_detail(console_id: str) -> str:
-    return f"Unknown console_id {console_id!r} for this user."
+INVALID_STORAGE_DEVICE_KIND_DETAIL: Final = f'kind must be "{StorageDeviceKind.M2}" or "{StorageDeviceKind.USB}".'
 
 
 class StorageDeviceRequest(BaseModel):
-    """The ``POST /storage-devices`` request body."""
-
     name: str
     kind: str
     capacity_gb: float
-    buffer_gb: float = 0.0
+    buffer_gb: float = NO_BUFFER_GB
     console_id: str | None = None
 
 
 class StorageDeviceUpdateRequest(BaseModel):
-    """The ``PATCH /storage-devices/{device_id}`` request body -- every field optional, ``None`` leaves it
-    unchanged. ``kind`` is intentionally absent (fixed at creation, matching a console's ``platform``);
-    ``console_id`` is intentionally absent -- see the ``attach``/``detach`` routes below, the only place
-    attachment changes."""
-
     name: str | None = None
     capacity_gb: float | None = None
     buffer_gb: float | None = None
 
 
 class StorageDeviceResponse(BaseModel):
-    """One storage device, including its derived usable capacity."""
-
     device_id: str
     console_id: str | None
     name: str
@@ -61,23 +58,16 @@ class StorageDeviceResponse(BaseModel):
 
 
 class StorageDeviceInstallRequest(BaseModel):
-    """The ``PUT /storage-devices/{device_id}/installs/{game_id}`` request body."""
-
     installed: bool
 
 
 class StorageDeviceInstallResponse(BaseModel):
-    """The ``PUT /storage-devices/{device_id}/installs/{game_id}`` response body."""
-
     device_id: str
     game_id: str
     installed: bool
 
 
 class StorageDeviceInstallsResponse(BaseModel):
-    """The ``GET /storage-devices/{device_id}/installs`` response body -- every game id currently marked
-    installed on this device."""
-
     game_ids: list[str]
 
 
@@ -97,18 +87,22 @@ def _storage_device_kind(value: str) -> StorageDeviceKind:
     try:
         return storage_device_kind(value)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=INVALID_STORAGE_DEVICE_KIND_DETAIL) from exc
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=INVALID_STORAGE_DEVICE_KIND_DETAIL) from exc
 
 
 async def _require_owned_console(repository: CollectionsRepository, identity_sub: str, console_id: str) -> None:
-    """:raises fastapi.HTTPException: 400, if ``console_id`` doesn't belong to the caller -- matches how
-    ``collections_routes.save_collection`` validates a collection's own ``console_id`` before it can be
-    used, rather than trusting a foreign key alone to surface the mistake as an opaque 500."""
     if await repository.get_console(identity_sub, console_id) is None:
-        raise HTTPException(status_code=400, detail=unknown_console_detail(console_id))
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=unknown_console_detail(console_id))
 
 
-@router.post("", status_code=201, responses={**BEARER_ERROR_RESPONSES, 400: BAD_REQUEST_RESPONSE})
+async def _require_owned_device(repository: CollectionsRepository, identity_sub: str, device_id: str) -> StorageDevice:
+    device = await repository.get_storage_device(identity_sub, device_id)
+    if device is None:
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=STORAGE_DEVICE_NOT_FOUND_DETAIL)
+    return device
+
+
+@router.post(STORAGE_DEVICES_PATH, status_code=HTTPStatus.CREATED, responses=BAD_REQUEST_RESPONSES)
 async def create_storage_device(
     request: Request, body: StorageDeviceRequest, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> StorageDeviceResponse:
@@ -132,7 +126,7 @@ async def create_storage_device(
     return storage_device_response(device)
 
 
-@router.get("", responses={**BEARER_ERROR_RESPONSES})
+@router.get(STORAGE_DEVICES_PATH, responses=BEARER_ERROR_RESPONSES)
 async def list_storage_devices(
     request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> list[StorageDeviceResponse]:
@@ -142,7 +136,7 @@ async def list_storage_devices(
     return [storage_device_response(device) for device in devices]
 
 
-@router.get("/{device_id}", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.get(STORAGE_DEVICE_PATH, responses=NOT_FOUND_RESPONSES)
 async def get_storage_device(
     request: Request, device_id: str, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> StorageDeviceResponse:
@@ -151,13 +145,10 @@ async def get_storage_device(
     :raises fastapi.HTTPException: 404, if ``device_id`` doesn't belong to the caller.
     """
     repository: CollectionsRepository = request.app.state.collections_repository
-    device = await repository.get_storage_device(claims.sub, device_id)
-    if device is None:
-        raise HTTPException(status_code=404, detail=STORAGE_DEVICE_NOT_FOUND_DETAIL)
-    return storage_device_response(device)
+    return storage_device_response(await _require_owned_device(repository, claims.sub, device_id))
 
 
-@router.patch("/{device_id}", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.patch(STORAGE_DEVICE_PATH, responses=NOT_FOUND_RESPONSES)
 async def update_storage_device(
     request: Request,
     device_id: str,
@@ -173,11 +164,11 @@ async def update_storage_device(
         claims.sub, device_id, name=body.name, capacity_gb=body.capacity_gb, buffer_gb=body.buffer_gb
     )
     if device is None:
-        raise HTTPException(status_code=404, detail=STORAGE_DEVICE_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=STORAGE_DEVICE_NOT_FOUND_DETAIL)
     return storage_device_response(device)
 
 
-@router.delete("/{device_id}", status_code=204, responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.delete(STORAGE_DEVICE_PATH, status_code=HTTPStatus.NO_CONTENT, responses=NOT_FOUND_RESPONSES)
 async def delete_storage_device(
     request: Request, device_id: str, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> None:
@@ -188,50 +179,45 @@ async def delete_storage_device(
     repository: CollectionsRepository = request.app.state.collections_repository
     deleted = await repository.delete_storage_device(claims.sub, device_id)
     if not deleted:
-        raise HTTPException(status_code=404, detail=STORAGE_DEVICE_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=STORAGE_DEVICE_NOT_FOUND_DETAIL)
 
 
-@router.put(
-    "/{device_id}/attach/{console_id}",
-    responses={**BEARER_ERROR_RESPONSES, 400: BAD_REQUEST_RESPONSE, 404: NOT_FOUND_RESPONSE},
-)
+@router.put(ATTACH_TO_CONSOLE_PATH, responses=BAD_REQUEST_OR_NOT_FOUND_RESPONSES)
 async def attach_storage_device(
     request: Request, device_id: str, console_id: str, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> StorageDeviceResponse:
     """Attach a device to a console -- e.g. plugging a USB drive or an M.2 expansion into it. Its
-    existing installs travel with it (see the module docstring); nothing else changes.
+    existing installs travel with it; nothing else changes.
 
     :raises fastapi.HTTPException: 404, if ``device_id`` doesn't belong to the caller. 400, if
         ``console_id`` isn't one of the caller's own consoles.
     """
     repository: CollectionsRepository = request.app.state.collections_repository
-    if await repository.get_storage_device(claims.sub, device_id) is None:
-        raise HTTPException(status_code=404, detail=STORAGE_DEVICE_NOT_FOUND_DETAIL)
+    await _require_owned_device(repository, claims.sub, device_id)
     await _require_owned_console(repository, claims.sub, console_id)
     device = await repository.set_storage_device_attachment(claims.sub, device_id, console_id)
     assert device is not None
     return storage_device_response(device)
 
 
-@router.delete("/{device_id}/attach", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.delete(ATTACH_PATH, responses=NOT_FOUND_RESPONSES)
 async def detach_storage_device(
     request: Request, device_id: str, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> StorageDeviceResponse:
     """Detach a device from whichever console it's currently attached to -- e.g. unplugging a USB drive.
     Its installs stay recorded on the device itself; they simply aren't attributed to any console until
-    it's re-attached (see the module docstring).
+    it's re-attached.
 
     :raises fastapi.HTTPException: 404, if ``device_id`` doesn't belong to the caller.
     """
     repository: CollectionsRepository = request.app.state.collections_repository
-    if await repository.get_storage_device(claims.sub, device_id) is None:
-        raise HTTPException(status_code=404, detail=STORAGE_DEVICE_NOT_FOUND_DETAIL)
+    await _require_owned_device(repository, claims.sub, device_id)
     device = await repository.set_storage_device_attachment(claims.sub, device_id, None)
     assert device is not None
     return storage_device_response(device)
 
 
-@router.get("/{device_id}/installs", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.get(INSTALLS_PATH, responses=NOT_FOUND_RESPONSES)
 async def get_storage_device_installs(
     request: Request, device_id: str, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> StorageDeviceInstallsResponse:
@@ -240,13 +226,12 @@ async def get_storage_device_installs(
     :raises fastapi.HTTPException: 404, if ``device_id`` doesn't belong to the caller.
     """
     repository: CollectionsRepository = request.app.state.collections_repository
-    if await repository.get_storage_device(claims.sub, device_id) is None:
-        raise HTTPException(status_code=404, detail=STORAGE_DEVICE_NOT_FOUND_DETAIL)
+    await _require_owned_device(repository, claims.sub, device_id)
     game_ids = await repository.list_storage_device_installed_game_ids(device_id)
     return StorageDeviceInstallsResponse(game_ids=sorted(game_ids))
 
 
-@router.put("/{device_id}/installs/{game_id}", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.put(INSTALL_PATH, responses=NOT_FOUND_RESPONSES)
 async def set_storage_device_install(
     request: Request,
     device_id: str,
@@ -268,9 +253,6 @@ async def set_storage_device_install(
     :raises fastapi.HTTPException: 404, if ``device_id`` doesn't belong to the caller.
     """
     collections_repository: CollectionsRepository = request.app.state.collections_repository
-    device = await collections_repository.get_storage_device(claims.sub, device_id)
-    if device is None:
-        raise HTTPException(status_code=404, detail=STORAGE_DEVICE_NOT_FOUND_DETAIL)
-
+    await _require_owned_device(collections_repository, claims.sub, device_id)
     await collections_repository.set_storage_device_install(device_id, game_id, body.installed)
     return StorageDeviceInstallResponse(device_id=device_id, game_id=game_id, installed=body.installed)

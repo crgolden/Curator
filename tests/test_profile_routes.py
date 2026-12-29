@@ -1,15 +1,7 @@
-"""Tests for /me/profile-settings, /users/{sub}/profile, /users/{sub}/follow, /users/{sub}/followers,
-/users/{sub}/following, /users/{sub}/library, and /users/{sub}/collections.
-
-Big enough to warrant its own file (unlike trophy/identity/enrichment-keys, which share test_routes.py).
-Every collaborator is a hand-written fake -- no unittest.mock, matching the rest of this suite. The fake
-TrophyClientFactory/SocialClient stand-ins return canned data keyed by the ``account_id`` argument they
-were called with, so tests can assert B's request resolved A's ``account_id``, never B's own.
-"""
-
 from __future__ import annotations
 
 import asyncio
+import string
 from dataclasses import replace
 from datetime import datetime, timedelta
 from http import HTTPStatus
@@ -28,8 +20,9 @@ from curator.collections.repository import (
     VISIBILITY_UNLISTED,
     CollectionDefinition,
 )
-from curator.library.repository import HIDDEN_EXCLUDE
+from curator.library.repository import HiddenFilter
 from curator.library_routes import LibraryGenresResponse
+from curator.openapi_responses import error_detail
 from curator.persistence.crypto import TokenCrypto
 from curator.persistence.follow_repository import FollowEdge
 from curator.persistence.profile_link_repository import (
@@ -41,6 +34,10 @@ from curator.persistence.profile_link_repository import (
 from curator.persistence.profile_repository import ProfileSettings
 from curator.persistence.repository import LinkRecord
 from curator.profile_routes import (
+    HANDLE_PUNCTUATION,
+    INVALID_HANDLE_DETAIL,
+    MAX_HANDLE_LENGTH,
+    MIN_HANDLE_LENGTH,
     FollowListResponse,
     ProfileDefinitionResponse,
     ProfileIdentityResponse,
@@ -55,19 +52,9 @@ from curator.profile_routes import (
 )
 from curator.psn.errors import PsnAuthError
 from curator.psn.models import TrophyCounts, TrophySummary
-from curator.psn.title_platform import PS3, PS5
-from curator.query_params import LIMIT_PARAM, OFFSET_PARAM
-from curator.trophy_routes import TrophyCountsResponse
-from test_routes import (
-    FakeAuditRepository,
-    FakeRepository,
-    FakeTokenValidator,
-    _bearer,
-    _claims,
-    _make_settings,
-    _path,
-)
-from test_values import (
+from curator.psn.title_platform import ConsolePlatform
+from curator.query_params import LIMIT_PARAM, NO_OFFSET, OFFSET_PARAM
+from curator.testing.generated import (
     lowercase_token,
     new_account_id,
     new_console_id,
@@ -86,6 +73,17 @@ from test_values import (
     new_utc_instant,
     token_from_first_half_of_alphabet,
     token_from_second_half_of_alphabet,
+)
+from curator.testing.outside_values import REGION_FIELD
+from curator.trophy_routes import TrophyCountsResponse
+from test_routes import (
+    FakeAuditRepository,
+    FakeRepository,
+    FakeTokenValidator,
+    _bearer,
+    _claims,
+    _make_settings,
+    _path,
 )
 
 SUB_A = new_identity_sub()
@@ -135,7 +133,7 @@ class FakeFollowRepository:
         key = (follower_sub, followed_sub)
         if key not in self.edges:
             self.edges[key] = self._next_time
-            self._next_time += timedelta(seconds=1)
+            self._next_time += timedelta.resolution
 
     async def unfollow(self, follower_sub: str, followed_sub: str) -> bool:
         return self.edges.pop((follower_sub, followed_sub), None) is not None
@@ -144,18 +142,18 @@ class FakeFollowRepository:
         return (follower_sub, followed_sub) in self.edges
 
     async def follower_count(self, sub: str) -> int:
-        return sum(1 for (_f, t) in self.edges if t == sub)
+        return len([follower for (follower, followed) in self.edges if followed == sub])
 
     async def following_count(self, sub: str) -> int:
-        return sum(1 for (f, _t) in self.edges if f == sub)
+        return len([followed for (follower, followed) in self.edges if follower == sub])
 
-    async def list_followers(self, sub: str, *, limit: int, offset: int = 0) -> list[FollowEdge]:
+    async def list_followers(self, sub: str, *, limit: int, offset: int = NO_OFFSET) -> list[FollowEdge]:
         items = sorted(
             ((f, ts) for (f, t), ts in self.edges.items() if t == sub), key=lambda item: item[1], reverse=True
         )
         return [FollowEdge(sub=f, followed_at=ts) for f, ts in items[offset : offset + limit]]
 
-    async def list_following(self, sub: str, *, limit: int, offset: int = 0) -> list[FollowEdge]:
+    async def list_following(self, sub: str, *, limit: int, offset: int = NO_OFFSET) -> list[FollowEdge]:
         items = sorted(
             ((t, ts) for (f, t), ts in self.edges.items() if f == sub), key=lambda item: item[1], reverse=True
         )
@@ -163,8 +161,6 @@ class FakeFollowRepository:
 
 
 class FakeProfileTrophyClient:
-    """Returns a canned TrophySummary keyed by the account_id it was called with, or raises PsnAuthError."""
-
     def __init__(self, summaries_by_account_id: dict[str, TrophySummary], *, raise_auth_error: bool = False) -> None:
         self._summaries = summaries_by_account_id
         self._raise_auth_error = raise_auth_error
@@ -178,8 +174,6 @@ class FakeProfileTrophyClient:
 
 
 class FakeProfileTrophyClientFactory:
-    """Records which viewer sub built the client; raises RuntimeError for a sub with no PSN link."""
-
     def __init__(self) -> None:
         self.linked: dict[str, FakeProfileTrophyClient] = {}
         self.calls: list[str] = []
@@ -193,8 +187,6 @@ class FakeProfileTrophyClientFactory:
 
 
 class FakeProfileSocialClient:
-    """Returns a canned online_id keyed by the account_id it was called with, or raises PsnAuthError."""
-
     def __init__(self, online_ids_by_account_id: dict[str, str | None], *, raise_auth_error: bool = False) -> None:
         self._online_ids = online_ids_by_account_id
         self._raise_auth_error = raise_auth_error
@@ -236,8 +228,8 @@ class FakeLibraryRepository:
         sort,
         sort_dir,
         limit,
-        offset=0,
-        hidden=HIDDEN_EXCLUDE,
+        offset=NO_OFFSET,
+        hidden=HiddenFilter.EXCLUDE,
     ):
         games = self._games_by_sub.get(identity_sub, [])
         return games[offset : offset + limit], len(games)
@@ -286,7 +278,7 @@ def _site() -> ProfileLinkSite:
         site_key=lowercase_token(),
         display_name=new_game_title(),
         url_template=f"{new_endpoint_url()}/{HANDLE_PLACEHOLDER}",
-        sort_order=1,
+        sort_order=new_small_count(),
     )
 
 
@@ -597,8 +589,9 @@ def test_owner_sees_real_counts_from_the_same_fixtures_the_viewer_is_denied():
     _seed_users(repository, SUB_A)
     profile_repository = FakeProfileRepository()
     profile_repository.settings[SUB_A] = _HIDDEN
-    library_repository = FakeLibraryRepository({SUB_A: [FakeLibraryGameView()]})
-    collections_repository = FakeCollectionsRepository({SUB_A: [_definition(visibility=VISIBILITY_PUBLIC)]})
+    games, definitions = [FakeLibraryGameView()], [_definition(visibility=VISIBILITY_PUBLIC)]
+    library_repository = FakeLibraryRepository({SUB_A: games})
+    collections_repository = FakeCollectionsRepository({SUB_A: definitions})
 
     client, *_ = _build(
         repository=repository,
@@ -609,8 +602,8 @@ def test_owner_sees_real_counts_from_the_same_fixtures_the_viewer_is_denied():
 
     body = _profile(client, SUB_A, TOKEN_A)
 
-    assert body.library_count == 1
-    assert body.collections_count == 1
+    assert body.library_count == len(games)
+    assert body.collections_count == len(definitions)
 
 
 def test_collections_count_for_a_non_owner_excludes_private_and_unlisted():
@@ -618,8 +611,9 @@ def test_collections_count_for_a_non_owner_excludes_private_and_unlisted():
     _seed_users(repository, SUB_A, SUB_B)
     profile_repository = FakeProfileRepository()
     profile_repository.settings[SUB_A] = _settings(is_public=True, show_collections=True)
+    public_definitions = [_definition(visibility=VISIBILITY_PUBLIC)]
     definitions = [
-        _definition(visibility=VISIBILITY_PUBLIC),
+        *public_definitions,
         _definition(visibility=VISIBILITY_UNLISTED),
         _definition(visibility=VISIBILITY_PRIVATE),
     ]
@@ -629,7 +623,7 @@ def test_collections_count_for_a_non_owner_excludes_private_and_unlisted():
         repository=repository, profile_repository=profile_repository, collections_repository=collections_repository
     )
 
-    assert _profile(client, SUB_A, TOKEN_B).collections_count == 1
+    assert _profile(client, SUB_A, TOKEN_B).collections_count == len(public_definitions)
     assert _profile(client, SUB_A, TOKEN_A).collections_count == len(definitions)
 
 
@@ -740,19 +734,7 @@ def test_setting_a_profile_link_rejects_a_site_outside_the_allowlist():
     assert response.status_code == HTTPStatus.BAD_REQUEST
 
 
-@pytest.mark.parametrize(
-    "handle",
-    [
-        "javascript:alert(1)",
-        "../../etc/passwd",
-        "deeprog?x=1",
-        "deep rog",
-        "ab",
-        "a" * 17,
-        "<script>",
-    ],
-)
-def test_setting_a_profile_link_rejects_a_handle_that_is_not_a_handle(handle):
+def _reject_handle(handle) -> None:
     repository = FakeRepository()
     _seed_users(repository, SUB_A)
     site = _site()
@@ -761,6 +743,17 @@ def test_setting_a_profile_link_rejects_a_handle_that_is_not_a_handle(handle):
     response = _put_link(client, TOKEN_A, site.site_key, handle)
 
     assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert error_detail(response.json()) == INVALID_HANDLE_DETAIL
+
+
+@pytest.mark.parametrize("character", sorted(set(string.punctuation + string.whitespace) - set(HANDLE_PUNCTUATION)))
+def test_setting_a_profile_link_rejects_a_handle_holding_any_other_character(character):
+    _reject_handle(f"{_handle()[:MIN_HANDLE_LENGTH]}{character}{_handle()[:MIN_HANDLE_LENGTH]}")
+
+
+@pytest.mark.parametrize("length", [MIN_HANDLE_LENGTH - 1, MAX_HANDLE_LENGTH + 1])
+def test_setting_a_profile_link_rejects_a_handle_outside_the_length_bounds(length):
+    _reject_handle(_handle()[0] * length)
 
 
 def test_deleting_a_profile_link_is_idempotent():
@@ -849,7 +842,7 @@ def test_cross_user_trophy_lookup_uses_the_targets_account_id_via_the_viewers_ow
     assert [(row.identity_sub, row.action, row.outcome) for row in audit.rows] == [
         (SUB_B, ACTION_PROFILE_LOOKUP, OUTCOME_COMPLETED),
         (SUB_B, ACTION_PROFILE_LOOKUP, OUTCOME_COMPLETED),
-    ], "each lookup on the viewer's token is recorded against the viewer"
+    ]
 
 
 def test_a_cross_user_lookup_is_not_made_when_its_history_row_cannot_be_written():
@@ -877,7 +870,7 @@ def test_a_cross_user_lookup_is_not_made_when_its_history_row_cannot_be_written(
 
 
 def test_profile_identity_response_has_no_region_field_at_all():
-    assert "region" not in ProfileIdentityResponse.model_fields
+    assert REGION_FIELD not in ProfileIdentityResponse.model_fields
 
 
 def test_follow_unknown_sub_is_404():
@@ -948,8 +941,8 @@ def test_followers_not_gated_by_is_public():
 
     assert response.status_code == HTTPStatus.OK
     body = FollowListResponse.model_validate(response.json())
-    assert body.total == 1
-    assert body.entries[0].sub == SUB_B
+    assert [entry.sub for entry in body.entries] == [SUB_B]
+    assert body.total == len(body.entries)
 
 
 async def _follow_all(follow_repository: FakeFollowRepository, followers: list[str], followee: str) -> None:
@@ -959,7 +952,9 @@ async def _follow_all(follow_repository: FakeFollowRepository, followers: list[s
 
 def test_followers_pagination():
     repository = FakeRepository()
-    followers = [new_identity_sub() for _ in range(3)]
+    oldest, middle, newest = new_identity_sub(), new_identity_sub(), new_identity_sub()
+    followers = [oldest, middle, newest]
+    skipped, shown = [newest], [middle, oldest]
     _seed_users(repository, SUB_A, *followers)
     follow_repository = FakeFollowRepository()
     client, *_ = _build(repository=repository, follow_repository=follow_repository)
@@ -968,14 +963,14 @@ def test_followers_pagination():
 
     response = client.get(
         _path(client, profile_routes.get_followers, sub=SUB_A),
-        params={LIMIT_PARAM: 2, OFFSET_PARAM: 1},
+        params={LIMIT_PARAM: len(shown), OFFSET_PARAM: len(skipped)},
         headers=_bearer(TOKEN_B),
     )
 
     assert response.status_code == HTTPStatus.OK
     body = FollowListResponse.model_validate(response.json())
-    assert body.total == 3
-    assert [entry.sub for entry in body.entries] == [followers[1], followers[0]]
+    assert body.total == len(followers)
+    assert [entry.sub for entry in body.entries] == shown
 
 
 def test_following_not_gated_by_is_public_and_unknown_sub_is_404():
@@ -1020,9 +1015,10 @@ def test_library_200_with_data_when_public_and_show_library_true():
         opencritic_enriched=False,
         psn_enriched=True,
         cover_image_url=new_cover_image_url(),
-        platforms=(PS5, PS3),
+        platforms=(ConsolePlatform.PS5, ConsolePlatform.PS3),
     )
-    library_repository = FakeLibraryRepository({SUB_A: [game]})
+    games = [game]
+    library_repository = FakeLibraryRepository({SUB_A: games})
     client, *_ = _build(
         repository=repository, profile_repository=profile_repository, library_repository=library_repository
     )
@@ -1046,10 +1042,10 @@ def test_library_200_with_data_when_public_and_show_library_true():
                 is_active=True,
                 percent_completed=None,
                 cover_image_url=game.cover_image_url,
-                platforms=[PS5, PS3],
+                platforms=[ConsolePlatform.PS5, ConsolePlatform.PS3],
             )
         ],
-        total=1,
+        total=len(games),
     )
 
 
@@ -1058,7 +1054,8 @@ def test_library_200_for_owner_regardless_of_flags():
     _seed_users(repository, SUB_A)
     profile_repository = FakeProfileRepository()
     profile_repository.settings[SUB_A] = _HIDDEN
-    library_repository = FakeLibraryRepository({SUB_A: [FakeLibraryGameView()]})
+    games = [FakeLibraryGameView()]
+    library_repository = FakeLibraryRepository({SUB_A: games})
     client, *_ = _build(
         repository=repository, profile_repository=profile_repository, library_repository=library_repository
     )
@@ -1067,8 +1064,8 @@ def test_library_200_for_owner_regardless_of_flags():
 
     assert response.status_code == HTTPStatus.OK
     body = ProfileLibraryPageResponse.model_validate(response.json())
-    assert len(body.games) == 1
-    assert body.total == 1
+    assert [game.game_id for game in body.games] == [game.game_id for game in games]
+    assert body.total == len(games)
 
 
 def test_library_genres_returns_distinct_genres_when_visible():
@@ -1180,7 +1177,8 @@ def test_collections_200_for_owner_regardless_of_flags():
     _seed_users(repository, SUB_A)
     profile_repository = FakeProfileRepository()
     profile_repository.settings[SUB_A] = _HIDDEN
-    collections_repository = FakeCollectionsRepository({SUB_A: [_definition(kind=CAPACITY_FILL_KIND)]})
+    definition = _definition(kind=CAPACITY_FILL_KIND)
+    collections_repository = FakeCollectionsRepository({SUB_A: [definition]})
     client, *_ = _build(
         repository=repository, profile_repository=profile_repository, collections_repository=collections_repository
     )
@@ -1188,7 +1186,7 @@ def test_collections_200_for_owner_regardless_of_flags():
     response = client.get(_path(client, profile_routes.get_user_collections, sub=SUB_A), headers=_bearer(TOKEN_A))
 
     assert response.status_code == HTTPStatus.OK
-    assert len(_DEFINITIONS.validate_python(response.json())) == 1
+    assert [d.definition_id for d in _DEFINITIONS.validate_python(response.json())] == [definition.definition_id]
 
 
 def _definition(**overrides):

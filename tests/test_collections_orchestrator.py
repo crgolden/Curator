@@ -1,5 +1,3 @@
-"""Tests for CollectionOrchestrator, using a hand-written fake CollectionsRepository."""
-
 from __future__ import annotations
 
 import pytest
@@ -7,29 +5,21 @@ import pytest
 from curator.collections.collection_orchestrator import (
     _DEFAULT_SIZE_GB,
     BYTES_PER_GB,
+    CONSOLE_REQUIRED_MESSAGE,
     IGNORED_FILTER_MIN_PERCENT_COMPLETED,
     IGNORED_FILTER_REASON_NO_TROPHY_DATA,
+    UNKNOWN_CONSOLE_MESSAGE,
+    UNKNOWN_EXCLUDED_CONSOLES_MESSAGE,
     CollectionOrchestrator,
 )
 from curator.collections.collection_spec import CAPACITY_FILL_KIND, FILTER_LIST_KIND, CollectionSpec
-from curator.collections.game_candidate import (
-    CAPPED_DEFAULT_SIZE,
-    DEFAULT_SIZE,
-    DOWNLOAD_SIZE,
-    ESTIMATED_SIZE,
-    MEASURED_SIZE,
-)
-from curator.collections.repository import (
-    STORAGE_KIND_M2,
-    STORAGE_KIND_USB,
-    RawCandidateRow,
-    StorageDevice,
-    UserConsole,
-)
+from curator.collections.game_candidate import SizeSource
+from curator.collections.repository import RawCandidateRow, StorageDevice, StorageDeviceKind, UserConsole
 from curator.collections.sort_order import COMPOSITE_DESC
-from curator.psn.title_platform import PS3, PS4, PS5, PSP
-from curator.scoring.size_estimation_service import SizeEstimate
-from test_values import (
+from curator.psn.title_platform import ConsolePlatform
+from curator.scoring.scoring_service import composite_score
+from curator.scoring.size_estimation_service import INDIE_TIER, SizeEstimate
+from curator.testing.generated import (
     lowercase_token,
     new_capacity_gb,
     new_console_id,
@@ -41,12 +31,14 @@ from test_values import (
     new_percent_below,
     new_percent_completed,
     new_positive_count,
+    new_psn_rating,
     new_review_score,
     new_review_score_below,
     new_size_gb_below,
     new_small_count,
     new_storage_device_id,
 )
+from curator.testing.message_patterns import exactly
 
 SUB = new_identity_sub()
 _CONSOLE_ID = new_console_id()
@@ -55,6 +47,8 @@ _GENRE = new_genre_name()
 _AAA_TIER = lowercase_token()
 _CRITICAL_SCORE = new_review_score()
 _AAA_ESTIMATE_GB = new_install_size_gb()
+_NO_BUFFER_GB = 0
+_NONE_MISSING = 0
 
 _SIZE_ESTIMATES = [
     SizeEstimate(
@@ -62,15 +56,15 @@ _SIZE_ESTIMATES = [
         title_pattern=None,
         aaa_tier=_AAA_TIER,
         genre_class=None,
-        platform=PS5,
+        platform=ConsolePlatform.PS5,
         size_gb=_AAA_ESTIMATE_GB,
     ),
     SizeEstimate(
         estimate_id=lowercase_token(),
         title_pattern=None,
-        aaa_tier="Indie",
+        aaa_tier=INDIE_TIER,
         genre_class=None,
-        platform=PS5,
+        platform=ConsolePlatform.PS5,
         size_gb=new_install_size_gb(),
     ),
 ]
@@ -84,7 +78,7 @@ class FakeCollectionsRepository:
         devices=None,
         *,
         has_trophy_data=False,
-        missing_trophy_data=0,
+        missing_trophy_data=_NONE_MISSING,
         media_ceilings=None,
     ):
         self._consoles = consoles or []
@@ -99,10 +93,10 @@ class FakeCollectionsRepository:
         self.exclude_installed_on_calls: list[tuple[str, ...] | None] = []
         self.include_non_games_calls: list[bool] = []
         self.missing_trophy_data_calls: list[str] = []
-        self.list_user_consoles_call_count = 0
+        self.list_user_consoles_calls: list[str] = []
 
     async def list_user_consoles(self, identity_sub):
-        self.list_user_consoles_call_count += 1
+        self.list_user_consoles_calls.append(identity_sub)
         return self._consoles
 
     async def list_storage_devices(self, identity_sub):
@@ -156,7 +150,7 @@ def _row(
         title=title or game_id,
         genre=genre,
         aaa_tier=aaa_tier,
-        franchise="",
+        franchise=None,
         critical_score=critical_score,
         oc_score=oc_score,
         psn_rating=psn_rating,
@@ -171,7 +165,7 @@ async def test_a_download_size_beats_an_estimate_and_a_measurement_beats_a_downl
     download_bytes = new_small_count() * BYTES_PER_GB
     measured_id, downloaded_id = new_game_id(), new_game_id()
     repository = FakeCollectionsRepository(
-        consoles=[_console(platform=PS5)],
+        consoles=[_console(platform=ConsolePlatform.PS5)],
         candidates=[
             _row(measured_id, measured_size_gb=measured_gb, download_size_bytes=download_bytes),
             _row(downloaded_id, download_size_bytes=download_bytes),
@@ -184,17 +178,19 @@ async def test_a_download_size_beats_an_estimate_and_a_measurement_beats_a_downl
     )
 
     by_id = {c.game_id: c for c in (*result.included, *result.excluded)}
-    assert (by_id[measured_id].size_gb, by_id[measured_id].size_source) == (measured_gb, MEASURED_SIZE)
+    assert (by_id[measured_id].size_gb, by_id[measured_id].size_source) == (measured_gb, SizeSource.MEASURED)
     assert (by_id[downloaded_id].size_gb, by_id[downloaded_id].size_source) == (
         download_bytes / BYTES_PER_GB,
-        DOWNLOAD_SIZE,
+        SizeSource.DOWNLOAD,
     )
 
 
 async def test_a_psp_candidate_with_no_size_data_resolves_to_the_media_ceiling():
     media_ceiling_gb = new_size_gb_below(_DEFAULT_SIZE_GB)
     repository = FakeCollectionsRepository(
-        consoles=[_console(platform=PSP)], candidates=[_row(new_game_id())], media_ceilings={PSP: media_ceiling_gb}
+        consoles=[_console(platform=ConsolePlatform.PSP)],
+        candidates=[_row(new_game_id())],
+        media_ceilings={ConsolePlatform.PSP: media_ceiling_gb},
     )
     orchestrator = CollectionOrchestrator(repository)
 
@@ -203,16 +199,18 @@ async def test_a_psp_candidate_with_no_size_data_resolves_to_the_media_ceiling()
     )
 
     candidate = (*result.included, *result.excluded)[0]
-    assert (candidate.size_gb, candidate.size_source) == (media_ceiling_gb, CAPPED_DEFAULT_SIZE)
+    assert (candidate.size_gb, candidate.size_source) == (media_ceiling_gb, SizeSource.CAPPED_DEFAULT)
 
 
 async def test_a_run_with_no_console_never_applies_a_media_ceiling():
-    repository = FakeCollectionsRepository(candidates=[_row(new_game_id())], media_ceilings={PS4: 1.0})
+    repository = FakeCollectionsRepository(
+        candidates=[_row(new_game_id())], media_ceilings={ConsolePlatform.PS4: new_size_gb_below(_DEFAULT_SIZE_GB)}
+    )
     orchestrator = CollectionOrchestrator(repository)
 
     result = await orchestrator.generate(SUB, CollectionSpec(kind=FILTER_LIST_KIND), size_estimates=[])
 
-    assert (result.included[0].size_gb, result.included[0].size_source) == (_DEFAULT_SIZE_GB, DEFAULT_SIZE)
+    assert (result.included[0].size_gb, result.included[0].size_source) == (_DEFAULT_SIZE_GB, SizeSource.DEFAULT)
 
 
 async def test_a_completion_floor_for_a_user_with_no_trophy_data_is_reported_as_ignored():
@@ -258,7 +256,9 @@ async def test_no_completion_floor_asks_nothing_about_trophy_data():
 
 
 async def test_a_capacity_fill_counts_every_content_kind_and_a_filter_list_does_not():
-    repository = FakeCollectionsRepository(consoles=[_console(platform=PS5)], candidates=[_row(new_game_id())])
+    repository = FakeCollectionsRepository(
+        consoles=[_console(platform=ConsolePlatform.PS5)], candidates=[_row(new_game_id())]
+    )
     orchestrator = CollectionOrchestrator(repository)
 
     await orchestrator.generate(SUB, CollectionSpec(kind=CAPACITY_FILL_KIND, console_id=_CONSOLE_ID), size_estimates=[])
@@ -272,32 +272,28 @@ async def test_capacity_fill_requires_console_id():
 
     spec_without_console = CollectionSpec(kind=CAPACITY_FILL_KIND)
 
-    with pytest.raises(ValueError, match="requires a console_id"):
+    with pytest.raises(ValueError, match=exactly(CONSOLE_REQUIRED_MESSAGE)):
         await orchestrator.generate(SUB, spec_without_console, size_estimates=[])
 
 
 async def test_capacity_fill_requires_known_console():
     orchestrator = CollectionOrchestrator(FakeCollectionsRepository(consoles=[]))
 
-    spec_with_missing_console = CollectionSpec(kind=CAPACITY_FILL_KIND, console_id=new_console_id())
+    unknown_console_id = new_console_id()
+    spec_with_missing_console = CollectionSpec(kind=CAPACITY_FILL_KIND, console_id=unknown_console_id)
 
-    with pytest.raises(ValueError, match="Unknown console_id"):
+    with pytest.raises(ValueError, match=exactly(UNKNOWN_CONSOLE_MESSAGE.format(unknown_console_id))):
         await orchestrator.generate(SUB, spec_with_missing_console, size_estimates=[])
 
 
 async def test_capacity_fill_uses_console_effective_capacity_and_platform():
+    game_id = new_game_id()
     measured_size_gb = new_install_size_gb()
-    console = UserConsole(
-        console_id=_CONSOLE_ID,
-        name=lowercase_token(),
-        platform=PS5,
-        raw_capacity_gb=new_capacity_gb(),
-        update_buffer_gb=new_install_size_gb(),
-        routing_genres=(),
-        fill_order=0,
+    console = _console(
+        platform=ConsolePlatform.PS5, raw_capacity_gb=new_capacity_gb(), update_buffer_gb=new_install_size_gb()
     )
     repository = FakeCollectionsRepository(
-        consoles=[console], candidates=[_row(new_game_id(), measured_size_gb=measured_size_gb)]
+        consoles=[console], candidates=[_row(game_id, measured_size_gb=measured_size_gb)]
     )
     orchestrator = CollectionOrchestrator(repository)
 
@@ -305,22 +301,14 @@ async def test_capacity_fill_uses_console_effective_capacity_and_platform():
         SUB, CollectionSpec(kind=CAPACITY_FILL_KIND, console_id=_CONSOLE_ID), size_estimates=[]
     )
 
-    assert repository.list_candidates_calls == [PS5]
-    assert len(result.included) == 1
+    assert repository.list_candidates_calls == [ConsolePlatform.PS5]
+    assert [c.game_id for c in result.included] == [game_id]
     assert result.used_gb == pytest.approx(measured_size_gb)
 
 
 async def test_capacity_fill_uses_measured_size_over_estimate():
     measured_size_gb = new_install_size_gb()
-    console = UserConsole(
-        console_id=_CONSOLE_ID,
-        name=PS5,
-        platform=PS5,
-        raw_capacity_gb=new_capacity_gb(),
-        update_buffer_gb=0.0,
-        routing_genres=(),
-        fill_order=0,
-    )
+    console = _console(platform=ConsolePlatform.PS5, raw_capacity_gb=new_capacity_gb())
     repository = FakeCollectionsRepository(
         consoles=[console], candidates=[_row(new_game_id(), measured_size_gb=measured_size_gb)]
     )
@@ -334,15 +322,7 @@ async def test_capacity_fill_uses_measured_size_over_estimate():
 
 
 async def test_capacity_fill_falls_back_to_estimate_when_no_measured_size():
-    console = UserConsole(
-        console_id=_CONSOLE_ID,
-        name=PS5,
-        platform=PS5,
-        raw_capacity_gb=new_capacity_gb(),
-        update_buffer_gb=0.0,
-        routing_genres=(),
-        fill_order=0,
-    )
+    console = _console(platform=ConsolePlatform.PS5, raw_capacity_gb=new_capacity_gb())
     repository = FakeCollectionsRepository(
         consoles=[console], candidates=[_row(new_game_id(), aaa_tier=_AAA_TIER, measured_size_gb=None)]
     )
@@ -355,16 +335,8 @@ async def test_capacity_fill_falls_back_to_estimate_when_no_measured_size():
     assert result.included[0].size_gb == _AAA_ESTIMATE_GB
 
 
-async def _resolve_one(candidate_row, *, platform=PS5, size_estimates=_SIZE_ESTIMATES):
-    console = UserConsole(
-        console_id=_CONSOLE_ID,
-        name=platform,
-        platform=platform,
-        raw_capacity_gb=new_capacity_gb(),
-        update_buffer_gb=0.0,
-        routing_genres=(),
-        fill_order=0,
-    )
+async def _resolve_one(candidate_row, *, platform=ConsolePlatform.PS5, size_estimates=_SIZE_ESTIMATES):
+    console = _console(platform=platform, raw_capacity_gb=new_capacity_gb())
     repository = FakeCollectionsRepository(consoles=[console], candidates=[candidate_row])
     orchestrator = CollectionOrchestrator(repository)
     result = await orchestrator.generate(
@@ -378,22 +350,21 @@ async def test_a_contributed_measurement_reports_itself_as_measured():
 
     candidate = await _resolve_one(_row(new_game_id(), measured_size_gb=contributed_size_gb))
 
-    assert (candidate.size_gb, candidate.size_source) == (contributed_size_gb, MEASURED_SIZE)
+    assert (candidate.size_gb, candidate.size_source) == (contributed_size_gb, SizeSource.MEASURED)
 
 
 async def test_a_size_estimates_band_reports_itself_as_estimated():
     candidate = await _resolve_one(_row(new_game_id(), aaa_tier=_AAA_TIER, measured_size_gb=None))
 
-    assert (candidate.size_gb, candidate.size_source) == (_AAA_ESTIMATE_GB, ESTIMATED_SIZE)
+    assert (candidate.size_gb, candidate.size_source) == (_AAA_ESTIMATE_GB, SizeSource.ESTIMATED)
 
 
 async def test_a_platform_with_no_seeded_band_reports_the_flat_fallback_as_default_not_as_an_estimate():
-    """0033 seeds PS5 and PS4 bands only, so every PS3, Vita, PSP, PS2 and PS1 title packs at the flat
-    size. Reporting that as an estimate makes a number nobody computed indistinguishable from one somebody
-    did, and it is exactly the case a client should prompt its owner to measure."""
-    candidate = await _resolve_one(_row(new_game_id(), aaa_tier=_AAA_TIER, measured_size_gb=None), platform=PS3)
+    candidate = await _resolve_one(
+        _row(new_game_id(), aaa_tier=_AAA_TIER, measured_size_gb=None), platform=ConsolePlatform.PS3
+    )
 
-    assert (candidate.size_gb, candidate.size_source) == (_DEFAULT_SIZE_GB, DEFAULT_SIZE)
+    assert (candidate.size_gb, candidate.size_source) == (_DEFAULT_SIZE_GB, SizeSource.DEFAULT)
 
 
 def _device(
@@ -401,9 +372,9 @@ def _device(
     *,
     identity_sub=SUB,
     console_id=_CONSOLE_ID,
-    kind=STORAGE_KIND_M2,
+    kind=StorageDeviceKind.M2,
     capacity_gb=_LARGE_CAPACITY_GB,
-    buffer_gb=0.0,
+    buffer_gb=_NO_BUFFER_GB,
 ):
     return StorageDevice(
         device_id=device_id,
@@ -419,18 +390,10 @@ def _device(
 async def test_capacity_fill_spills_overflow_onto_an_attached_device():
     size_gb = new_install_size_gb()
     first_game_id, second_game_id = new_game_id(), new_game_id()
-    console = UserConsole(
-        console_id=_CONSOLE_ID,
-        name=PS5,
-        platform=PS5,
-        raw_capacity_gb=size_gb,
-        update_buffer_gb=0.0,
-        routing_genres=(),
-        fill_order=0,
-    )
+    console = _console(platform=ConsolePlatform.PS5, raw_capacity_gb=size_gb)
     repository = FakeCollectionsRepository(
         consoles=[console],
-        devices=[_device(new_storage_device_id(), kind=STORAGE_KIND_M2, capacity_gb=size_gb)],
+        devices=[_device(new_storage_device_id(), kind=StorageDeviceKind.M2, capacity_gb=size_gb)],
         candidates=[
             _row(first_game_id, measured_size_gb=size_gb),
             _row(second_game_id, measured_size_gb=size_gb),
@@ -450,18 +413,10 @@ async def test_capacity_fill_spills_overflow_onto_an_attached_device():
 async def test_capacity_fill_never_offers_usb_storage_to_a_ps5_console():
     game_size_gb = new_install_size_gb()
     game_id = new_game_id()
-    console = UserConsole(
-        console_id=_CONSOLE_ID,
-        name=PS5,
-        platform=PS5,
-        raw_capacity_gb=new_size_gb_below(game_size_gb),
-        update_buffer_gb=0.0,
-        routing_genres=(),
-        fill_order=0,
-    )
+    console = _console(platform=ConsolePlatform.PS5, raw_capacity_gb=new_size_gb_below(game_size_gb))
     repository = FakeCollectionsRepository(
         consoles=[console],
-        devices=[_device(new_storage_device_id(), kind=STORAGE_KIND_USB, capacity_gb=new_capacity_gb())],
+        devices=[_device(new_storage_device_id(), kind=StorageDeviceKind.USB, capacity_gb=new_capacity_gb())],
         candidates=[_row(game_id, measured_size_gb=game_size_gb)],
     )
     orchestrator = CollectionOrchestrator(repository)
@@ -477,18 +432,10 @@ async def test_capacity_fill_never_offers_usb_storage_to_a_ps5_console():
 async def test_capacity_fill_offers_usb_storage_to_a_ps4_console():
     game_size_gb = new_install_size_gb()
     game_id = new_game_id()
-    console = UserConsole(
-        console_id=_CONSOLE_ID,
-        name=PS4,
-        platform=PS4,
-        raw_capacity_gb=new_size_gb_below(game_size_gb),
-        update_buffer_gb=0.0,
-        routing_genres=(),
-        fill_order=0,
-    )
+    console = _console(platform=ConsolePlatform.PS4, raw_capacity_gb=new_size_gb_below(game_size_gb))
     repository = FakeCollectionsRepository(
         consoles=[console],
-        devices=[_device(new_storage_device_id(), kind=STORAGE_KIND_USB, capacity_gb=new_capacity_gb())],
+        devices=[_device(new_storage_device_id(), kind=StorageDeviceKind.USB, capacity_gb=new_capacity_gb())],
         candidates=[_row(game_id, measured_size_gb=game_size_gb)],
     )
     orchestrator = CollectionOrchestrator(repository)
@@ -504,22 +451,14 @@ async def test_capacity_fill_offers_usb_storage_to_a_ps4_console():
 async def test_capacity_fill_ignores_devices_attached_to_a_different_console():
     game_size_gb = new_install_size_gb()
     game_id = new_game_id()
-    console = UserConsole(
-        console_id=_CONSOLE_ID,
-        name=PS5,
-        platform=PS5,
-        raw_capacity_gb=new_size_gb_below(game_size_gb),
-        update_buffer_gb=0.0,
-        routing_genres=(),
-        fill_order=0,
-    )
+    console = _console(platform=ConsolePlatform.PS5, raw_capacity_gb=new_size_gb_below(game_size_gb))
     repository = FakeCollectionsRepository(
         consoles=[console],
         devices=[
             _device(
                 new_storage_device_id(),
                 console_id=new_console_id(),
-                kind=STORAGE_KIND_M2,
+                kind=StorageDeviceKind.M2,
                 capacity_gb=new_capacity_gb(),
             )
         ],
@@ -536,13 +475,14 @@ async def test_capacity_fill_ignores_devices_attached_to_a_different_console():
 
 
 async def test_filter_list_does_not_require_console():
-    repository = FakeCollectionsRepository(candidates=[_row(new_game_id())])
+    game_id = new_game_id()
+    repository = FakeCollectionsRepository(candidates=[_row(game_id)])
     orchestrator = CollectionOrchestrator(repository)
 
     result = await orchestrator.generate(SUB, CollectionSpec(kind=FILTER_LIST_KIND), size_estimates=[])
 
     assert repository.list_candidates_calls == [None]
-    assert len(result.included) == 1
+    assert [c.game_id for c in result.included] == [game_id]
     assert result.used_gb is None
 
 
@@ -597,17 +537,16 @@ async def test_free_to_play_penalizes_rank_score():
     assert by_id[free_to_play_id].rank_score < by_id[paid_id].rank_score
 
 
-async def test_missing_aaa_tier_stays_none_rather_than_indie_or_empty_string():
-    """WP8: a game with no recorded tier must not silently satisfy an Indie-tier predicate/filter -- see
-    CollectionOrchestrator._score's own comment for the full diagnosis (defaulting to "Indie" here
-    previously misclassified two real-world titles).
+async def test_a_missing_genre_and_franchise_stay_none():
+    repository = FakeCollectionsRepository(candidates=[_row(new_game_id(), genre=None)])
+    orchestrator = CollectionOrchestrator(repository)
 
-    The absent value is ``None``. It was ``""`` until the null sweep reached this field: the WP8 fix
-    needed *something* that matched no tier and ``""`` was the smallest change at the time, with the
-    real correction deferred because it ripples into ``CollectionGameResponse`` and Librarian's item
-    template. ``None`` is the honest spelling -- ``""`` is a value, and a value invites an equality
-    check that should never succeed.
-    """
+    result = await orchestrator.generate(SUB, CollectionSpec(kind=FILTER_LIST_KIND), size_estimates=[])
+
+    assert [(c.genre, c.franchise) for c in result.included] == [(None, None)]
+
+
+async def test_missing_aaa_tier_stays_none_rather_than_indie_or_empty_string():
     repository = FakeCollectionsRepository(candidates=[_row(new_game_id(), aaa_tier=None)])
     orchestrator = CollectionOrchestrator(repository)
 
@@ -619,12 +558,12 @@ async def test_missing_aaa_tier_stays_none_rather_than_indie_or_empty_string():
 async def test_missing_aaa_tier_does_not_satisfy_an_indie_tier_filter():
     untiered_id, indie_id = new_game_id(), new_game_id()
     repository = FakeCollectionsRepository(
-        candidates=[_row(untiered_id, aaa_tier=None), _row(indie_id, aaa_tier="Indie")]
+        candidates=[_row(untiered_id, aaa_tier=None), _row(indie_id, aaa_tier=INDIE_TIER)]
     )
     orchestrator = CollectionOrchestrator(repository)
 
     result = await orchestrator.generate(
-        SUB, CollectionSpec(kind=FILTER_LIST_KIND, aaa_tier_filter="Indie"), size_estimates=[]
+        SUB, CollectionSpec(kind=FILTER_LIST_KIND, aaa_tier_filter=INDIE_TIER), size_estimates=[]
     )
 
     assert [c.game_id for c in result.included] == [indie_id]
@@ -632,14 +571,15 @@ async def test_missing_aaa_tier_does_not_satisfy_an_indie_tier_filter():
 
 
 async def test_composite_score_averages_available_sources():
+    critical_score, oc_score, psn_rating = new_review_score(), new_review_score(), new_psn_rating()
     repository = FakeCollectionsRepository(
-        candidates=[_row(new_game_id(), critical_score=80.0, oc_score=90.0, psn_rating=5.0)]
+        candidates=[_row(new_game_id(), critical_score=critical_score, oc_score=oc_score, psn_rating=psn_rating)]
     )
     orchestrator = CollectionOrchestrator(repository)
 
     result = await orchestrator.generate(SUB, CollectionSpec(kind=FILTER_LIST_KIND), size_estimates=[])
 
-    assert result.included[0].composite_score == pytest.approx((80 + 90 + 100) / 3, rel=1e-3)
+    assert result.included[0].composite_score == composite_score(critical_score, oc_score, psn_rating)
 
 
 async def test_completion_map_attaches_percent_completed_to_candidates():
@@ -694,7 +634,12 @@ async def test_min_percent_completed_skipped_when_completion_unavailable():
 
 
 def _console(
-    console_id=_CONSOLE_ID, *, platform=PS5, raw_capacity_gb=_LARGE_CAPACITY_GB, update_buffer_gb=0.0, routing_genres=()
+    console_id=_CONSOLE_ID,
+    *,
+    platform=ConsolePlatform.PS5,
+    raw_capacity_gb=_LARGE_CAPACITY_GB,
+    update_buffer_gb=_NO_BUFFER_GB,
+    routing_genres=(),
 ):
     return UserConsole(
         console_id=console_id,
@@ -703,15 +648,11 @@ def _console(
         raw_capacity_gb=raw_capacity_gb,
         update_buffer_gb=update_buffer_gb,
         routing_genres=routing_genres,
-        fill_order=0,
+        fill_order=new_small_count(),
     )
 
 
 async def test_capacity_fill_now_applies_genre_filter_before_packing():
-    """Previously capacity_fill ignored genre_filter/min_score/aaa_tier_filter/filter_predicate entirely
-    -- only routing_genres (a console property) ever filtered this pool. Reproducing the legacy PS4
-    Criterion/Blockbuster rule (Tools/PlayStation/LIFECYCLE_AUDIT.md) needs both a genre predicate and GB
-    packing in the same run."""
     matching_genre, other_genre = new_genre_name(), new_genre_name()
     matching_id = new_game_id()
     repository = FakeCollectionsRepository(
@@ -733,9 +674,6 @@ async def test_capacity_fill_now_applies_genre_filter_before_packing():
 
 
 async def test_capacity_fill_predicate_filtering_is_safe_for_every_existing_spec():
-    """No existing capacity_fill spec has ever set genre_filter/min_score/aaa_tier_filter/filter_predicate
-    -- confirms the new pre-filter step is a genuine no-op (pool unchanged) when none of those are set,
-    so this change can't silently narrow an already-saved definition's results."""
     first_id, second_id = new_game_id(), new_game_id()
     repository = FakeCollectionsRepository(
         consoles=[_console()],
@@ -754,9 +692,6 @@ async def test_capacity_fill_predicate_filtering_is_safe_for_every_existing_spec
 
 
 async def test_capacity_fill_unmatched_is_distinct_from_capacity_overflow():
-    """unmatched (didn't satisfy the spec's own filter at all) and excluded (matched but didn't fit) are
-    two different buckets -- the distinction collection chaining needs (see CollectionResult's own
-    docstring)."""
     size_gb = new_install_size_gb()
     matching_genre, other_genre = new_genre_name(), new_genre_name()
     fits_id, overflows_id, wrong_genre_id = new_game_id(), new_game_id(), new_game_id()
@@ -782,8 +717,6 @@ async def test_capacity_fill_unmatched_is_distinct_from_capacity_overflow():
 
 
 async def test_filter_list_unmatched_is_always_empty():
-    """filter_list has no capacity constraint, so excluded already means exactly what unmatched would --
-    unmatched stays empty rather than double-reporting the same games two different ways."""
     matching_genre, other_genre = new_genre_name(), new_genre_name()
     repository = FakeCollectionsRepository(
         candidates=[_row(new_game_id(), genre=matching_genre), _row(new_game_id(), genre=other_genre)]
@@ -798,9 +731,6 @@ async def test_filter_list_unmatched_is_always_empty():
 
 
 async def test_chained_candidate_ids_bypass_the_specs_own_predicate():
-    """The legacy PS4 cascade's whole point: Blockbuster's input is blockbuster_candidates (normally
-    filtered) *plus* criterion_overflow/uncategorised, unfiltered -- a chained-in game id must not be
-    re-excluded just because it doesn't match this run's own genre filter."""
     filtered_genre = new_genre_name()
     blockbuster_match_id, chained_in_id, neither_id = new_game_id(), new_game_id(), new_game_id()
     repository = FakeCollectionsRepository(
@@ -825,12 +755,6 @@ async def test_chained_candidate_ids_bypass_the_specs_own_predicate():
 
 
 async def test_chained_candidate_ids_order_breaks_ties():
-    """With sort_order=COMPOSITE_DESC (no rank_score tiebreak), two exactly-tied candidates fall back to
-    input order -- chained_candidate_ids' own sequence order, not candidate id or pool order, decides
-    which one wins when only one fits. This is what let the legacy PS4 cascade's exact
-    ``criterion_overflow`` (already composite-sorted) before ``uncategorised`` concatenation order
-    reproduce its real tie-breaks; getting this wrong is what caused an early version of this reproduction
-    to land one title off (Tools/PlayStation/LIFECYCLE_AUDIT.md)."""
     size_gb = new_install_size_gb()
     tied_score = new_review_score()
     row_genre, filtered_genre = new_genre_name(), new_genre_name()
@@ -919,14 +843,13 @@ async def test_exclude_installed_on_rejects_a_console_that_is_not_the_callers_ow
     repository = FakeCollectionsRepository(consoles=[_console(console_id=_CONSOLE_ID)])
     orchestrator = CollectionOrchestrator(repository)
 
-    spec = CollectionSpec(kind=FILTER_LIST_KIND, exclude_installed_on=(new_console_id(),))
-    with pytest.raises(ValueError, match="Unknown console_id"):
+    unowned_console_id = new_console_id()
+    spec = CollectionSpec(kind=FILTER_LIST_KIND, exclude_installed_on=(unowned_console_id,))
+    with pytest.raises(ValueError, match=exactly(UNKNOWN_EXCLUDED_CONSOLES_MESSAGE.format([unowned_console_id]))):
         await orchestrator.generate(SUB, spec, size_estimates=[])
 
 
 async def test_exclude_installed_on_fetches_consoles_only_once_for_capacity_fill():
-    """capacity_fill already needs list_user_consoles for its own console/bin resolution -- exclude_
-    installed_on's ownership check must reuse that same fetch, not issue a second query."""
     repository = FakeCollectionsRepository(
         consoles=[_console(console_id=_CONSOLE_ID)],
         candidates=[_row(new_game_id(), measured_size_gb=new_install_size_gb())],
@@ -939,15 +862,13 @@ async def test_exclude_installed_on_fetches_consoles_only_once_for_capacity_fill
         size_estimates=[],
     )
 
-    assert repository.list_user_consoles_call_count == 1
+    assert repository.list_user_consoles_calls == [SUB]
 
 
 async def test_filter_list_with_no_exclude_installed_on_never_fetches_consoles():
-    """The common case -- filter_list, no exclude_installed_on -- must cost zero extra queries versus
-    before this feature existed."""
     repository = FakeCollectionsRepository(candidates=[_row(new_game_id())])
     orchestrator = CollectionOrchestrator(repository)
 
     await orchestrator.generate(SUB, CollectionSpec(kind=FILTER_LIST_KIND), size_estimates=[])
 
-    assert repository.list_user_consoles_call_count == 0
+    assert repository.list_user_consoles_calls == []

@@ -1,73 +1,79 @@
 from __future__ import annotations
 
-import uuid
-
 import pytest
 
-from curator.catalog.title_normalization import edition_family, normalize_name, normalized_title
-
-TRADEMARK_SYMBOL = "™"
-REGISTERED_SYMBOL = "®"
-COPYRIGHT_SYMBOL = "©"
-UMLAUT_O = "ö"
-
-
-def _word() -> str:
-    return uuid.uuid4().hex
+from curator.catalog.title_normalization import (
+    TRADEMARK_LETTERS,
+    TRADEMARK_SYMBOLS,
+    edition_family,
+    normalize_name,
+    normalized_title,
+)
+from curator.testing.generated import lowercase_token, new_accented_letter_and_its_base, new_blank
 
 
-@pytest.mark.parametrize("marker", [TRADEMARK_SYMBOL, REGISTERED_SYMBOL, COPYRIGHT_SYMBOL])
+@pytest.mark.parametrize("marker", list(TRADEMARK_SYMBOLS))
 def test_normalize_name_strips_a_trailing_trademark_marker(marker: str) -> None:
-    title = _word()
+    title = lowercase_token()
 
     assert normalize_name(f"{title}{marker}") == title
 
 
 def test_normalize_name_strips_the_trademark_letters_and_the_parentheses_that_held_them() -> None:
-    title = _word()
+    title = lowercase_token()
 
-    assert normalize_name(f"{title} (TM)") == title
+    assert normalize_name(f"{title} ({TRADEMARK_LETTERS})") == title
 
 
 def test_edition_family_drops_every_edition_keyword_and_the_space_it_leaves() -> None:
-    base = f"{_word()} {_word()}"
-    keywords = [f"{_word()} {_word()}", f"{_word()} {_word()}"]
+    base = f"{lowercase_token()} {lowercase_token()}"
+    first_keyword = f"{lowercase_token()} {lowercase_token()}"
+    second_keyword = f"{lowercase_token()} {lowercase_token()}"
 
-    assert edition_family(f"{base} {keywords[0]} {keywords[1]}", keywords) == base
+    assert edition_family(f"{base} {first_keyword} {second_keyword}", [first_keyword, second_keyword]) == base
 
 
 def test_edition_family_lowers_the_name_before_matching_the_way_functions_does() -> None:
-    base = _word()
-    keyword = f"{_word()} {_word()}"
+    base = lowercase_token()
+    keyword = f"{lowercase_token()} {lowercase_token()}"
 
     assert edition_family(f"{base.upper()} {keyword.upper()}", [keyword]) == base
 
 
-def test_normalize_name_keeps_the_letters_tm_inside_a_word() -> None:
-    title = f"{_word()}tm{_word()}"
+def test_normalize_name_keeps_the_trademark_letters_inside_a_word() -> None:
+    title = f"{lowercase_token()}{TRADEMARK_LETTERS}{lowercase_token()}"
 
     assert normalize_name(title) == title
 
 
 def test_normalize_name_drops_accents_the_way_the_ingestion_runtime_does() -> None:
-    rest = _word()
+    accented, base = new_accented_letter_and_its_base()
+    rest = lowercase_token()
 
-    assert normalize_name(f"{UMLAUT_O}{rest}") == f"o{rest}"
+    assert normalize_name(f"{accented}{rest}") == f"{base}{rest}"
 
 
 def test_normalize_name_collapses_inner_whitespace_and_trims_the_ends() -> None:
-    first_word = _word()
-    second_word = _word()
+    first_word = lowercase_token()
+    second_word = lowercase_token()
+    name = f"{new_blank()}{first_word}{new_blank()}{second_word}{new_blank()}"
 
-    assert normalize_name(f"  {first_word}   {second_word}  ") == f"{first_word} {second_word}"
+    assert normalize_name(name) == f"{first_word} {second_word}"
 
 
-@pytest.mark.parametrize("name", [None, "", "   ", TRADEMARK_SYMBOL])
-def test_normalize_name_answers_none_when_nothing_is_left(name: str | None) -> None:
-    assert normalize_name(name) is None
+def test_normalize_name_answers_none_for_no_name() -> None:
+    assert normalize_name(None) is None
+
+
+def test_normalize_name_answers_none_for_a_blank_name() -> None:
+    assert normalize_name(new_blank()) is None
+
+
+def test_normalize_name_answers_none_when_only_trademark_markers_are_left() -> None:
+    assert normalize_name(TRADEMARK_SYMBOLS) is None
 
 
 def test_normalized_title_is_the_lower_case_display_form() -> None:
-    title = _word().upper()
+    title = lowercase_token().upper()
 
-    assert normalized_title(f" {title} ") == title.lower()
+    assert normalized_title(f"{new_blank()}{title}{new_blank()}") == title.lower()

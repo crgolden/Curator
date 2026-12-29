@@ -1,19 +1,17 @@
-"""Tests for GET/PUT /me/psn-preferences -- create_app wired with FakeRepository (the same DI-seam style
-as test_trophy_routes.py). Unlike the other new PSN-data routes, these two aren't gated by
-require_preference -- only unlinked (404) and linked (200) cases apply.
-"""
-
 from __future__ import annotations
 
 import random
+from http import HTTPStatus
 
 from fastapi.testclient import TestClient
 
 from curator import preferences_routes
 from curator.app import create_app
 from curator.deps import PREFERENCE_NOT_LINKED_DETAIL
+from curator.openapi_responses import error_detail
 from curator.persistence.crypto import TokenCrypto
 from curator.preferences_routes import PsnPreferences
+from curator.testing.generated import new_email_address, new_flag, new_identity_sub, new_opaque_token
 from test_routes import (
     FakeLibraryRepository,
     FakeRepository,
@@ -24,7 +22,6 @@ from test_routes import (
     _path,
     _seed_link,
 )
-from test_values import new_email_address, new_flag, new_identity_sub, new_opaque_token
 
 
 class _Caller:
@@ -81,8 +78,8 @@ def test_get_psn_preferences_no_link_is_404():
 
     response = client.get(_preferences_path(client), headers=_bearer(caller.token))
 
-    assert response.status_code == 404
-    assert response.json()["detail"] == PREFERENCE_NOT_LINKED_DETAIL
+    assert response.status_code == HTTPStatus.NOT_FOUND
+    assert error_detail(response.json()) == PREFERENCE_NOT_LINKED_DETAIL
 
 
 def test_get_psn_preferences_happy_path():
@@ -98,7 +95,7 @@ def test_get_psn_preferences_happy_path():
 
     response = client.get(_preferences_path(client), headers=_bearer(caller.token))
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     assert PsnPreferences.model_validate(response.json()) == stored
 
 
@@ -108,7 +105,7 @@ def test_get_psn_preferences_defaults_all_false():
 
     response = client.get(_preferences_path(client), headers=_bearer(caller.token))
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     assert PsnPreferences.model_validate(response.json()) == PsnPreferences(
         harvest_trophies=False,
         harvest_identity=False,
@@ -129,8 +126,8 @@ def test_put_psn_preferences_no_link_is_404():
         headers=_bearer(caller.token),
     )
 
-    assert response.status_code == 404
-    assert response.json()["detail"] == PREFERENCE_NOT_LINKED_DETAIL
+    assert response.status_code == HTTPStatus.NOT_FOUND
+    assert error_detail(response.json()) == PREFERENCE_NOT_LINKED_DETAIL
 
 
 def test_put_psn_preferences_happy_path():
@@ -144,7 +141,7 @@ def test_put_psn_preferences_happy_path():
         headers=_bearer(caller.token),
     )
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     assert PsnPreferences.model_validate(response.json()) == requested
     assert repository.set_psn_preferences_calls == [
         (
@@ -169,16 +166,10 @@ def test_put_psn_preferences_requires_all_four_fields():
         headers=_bearer(caller.token),
     )
 
-    assert response.status_code == 422
+    assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
 
 
 def test_put_psn_preferences_turning_trophies_off_clears_stored_progress():
-    """Opting out has to erase what was already collected, not merely stop collecting.
-
-    This is the promise /privacy makes in as many words ("turning trophy harvesting back off erases those
-    numbers, it doesn't just stop refreshing them"), so it needs an assertion holding it in place -- the
-    route can silently lose this branch and every other test here would still pass.
-    """
     caller = _Caller()
     client, _, library_repository = _build_linked(caller, harvest_trophies=True)
     requested = _harvest_flags_with_trophies(False)
@@ -189,14 +180,11 @@ def test_put_psn_preferences_turning_trophies_off_clears_stored_progress():
         headers=_bearer(caller.token),
     )
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     assert library_repository.clear_trophy_progress_calls == [caller.sub]
 
 
 def test_put_psn_preferences_leaving_trophies_on_does_not_clear_progress():
-    """Only the on-to-off transition erases. Re-saving preferences with trophies still on must not wipe a
-    user's progress as a side effect of toggling an unrelated flag.
-    """
     caller = _Caller()
     client, _, library_repository = _build_linked(caller, harvest_trophies=True)
     requested = _harvest_flags_with_trophies(True)
@@ -207,5 +195,5 @@ def test_put_psn_preferences_leaving_trophies_on_does_not_clear_progress():
         headers=_bearer(caller.token),
     )
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     assert library_repository.clear_trophy_progress_calls == []

@@ -124,7 +124,7 @@ is not possible in non-package mode". **Poetry still uses a project virtualenv i
 with creation disabled, so on a machine where `poetry env list` names one, the install lands there and
 `python` stays without the dependencies.
 
-`pyproject.toml` sets `pythonpath = ["src"]` and `testpaths = ["tests"]`, so `python -m pytest` from the
+`pyproject.toml` sets `pythonpath = ["src", "db"]` and `testpaths = ["tests"]`, so `python -m pytest` from the
 repo root picks up `src/curator` without an editable install of Curator itself. If running from a
 different working directory, either `Set-Location` into the repo root first or pass the tests directory
 and `-o pythonpath=<repo>/src` explicitly (or set the `PYTHONPATH` env var to `<repo>/src`).
@@ -152,6 +152,10 @@ exporters, the psycopg/requests instrumentors, the `Elasticsearch` client, `Queu
 hand-written fake swapped in via `monkeypatch.setattr` — no live OTLP collector, no live Elasticsearch node,
 no `unittest.mock`.
 
+A test that needs a real span takes its tracer from its own `TracerProvider`, as `recording_tracer` in
+`tests/test_jobs_queue_publisher.py` does, and never registers one globally. OpenTelemetry accepts one global
+provider per process, so whichever test registered first would decide what every later test in that worker sees.
+
 ## Integration tests (schema)
 
 `tests/test_schema.py` is the one place in this suite that touches a real PostgreSQL instance. It requires
@@ -159,10 +163,10 @@ the `CURATOR_TEST_DATABASE_URL` environment variable: unset, the module raises a
 naming the variable rather than the tier reading as passed. CI sets it, against the `postgres:17` service
 container described below.
 
-When set, a **session**-scoped fixture applies every `db/migrations/*.sql` file in filename order, once,
-inside a transaction that is never committed. Each test then runs inside a nested `SAVEPOINT` that is
-rolled back in teardown, and the session-wide transaction is rolled back when the module finishes — so a
-correctly-configured database is left exactly as it started, and nothing here ever commits.
+When set, a **session**-scoped fixture applies the `db/migrations/*.sql` files the database has not recorded, in
+filename order, through `db/run_migrations.py`, which commits them: the target is left migrated. Each test then
+runs in a transaction block that is rolled back in teardown, whether it passed, failed or tripped a constraint on
+purpose, so no test leaves a row behind.
 
 Replaying all the migrations per test instead cost roughly 11 seconds per test; building the schema once
 takes the module from ~286 s to under 2 s.
@@ -176,7 +180,7 @@ rather than several workers racing to apply the same migrations.
 
 ## Two local databases, two jobs — do not mix them
 
-`Curator/.env` defines both, and choosing correctly is the whole of it. **No superuser is needed for
+`.env` at the repo root defines both, and choosing correctly is the whole of it. **No superuser is needed for
 either, and nothing here should ever create or drop a database.**
 
 | variable | database | what it is for |
@@ -185,7 +189,7 @@ either, and nothing here should ever create or drop a database.**
 | `CURATOR_TEST_DATABASE_URL` | `curator_test` | **Automated testing only.** `test_schema.py` targets it, and so may another service's integration tests that read and write this schema. Nothing in it is precious, and anything that seeds it is expected to clean up after itself. |
 
 **A suite that empties or commits to tables guards on the database name, never on configuration.**
-`tests/disposable_database.py` refuses any database whose name does not end in `_test` (or `_triage`),
+`src/curator/testing/disposable_database.py` refuses any database whose name does not end in `_test` (or `_triage`),
 compared case-insensitively. Point the suite at any other name and it refuses before writing.
 
 **The `*_test` suffix binds CI too, and its service container is named `curator_test` for that reason

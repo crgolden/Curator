@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated
+from http import HTTPStatus
+from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
@@ -21,49 +22,46 @@ from curator.link_service import (
 from curator.link_service import link as link_account
 from curator.link_service import unlink as unlink_account
 from curator.me_routes import PsnSummary
-from curator.openapi_responses import BAD_REQUEST_RESPONSE, BEARER_ERROR_RESPONSES, CONFLICT_RESPONSE
+from curator.openapi_responses import (
+    BAD_REQUEST_OR_CONFLICT_RESPONSES,
+    BEARER_ERROR_RESPONSES,
+)
 from curator.persistence.crypto import TokenCrypto
 from curator.persistence.refresh_schedules_repository import RefreshSchedulesRepository
 from curator.persistence.repository import Repository
 from curator.reverify import reverify_link
 from curator.token_validation import TokenClaims
 
-router = APIRouter(tags=["account"])
+ACCOUNT_TAG: Final = "account"
+PSN_LINK_PATH: Final = "/psn/link"
 
-_ERROR_STATUS = {
-    LINK_ERROR_INVALID_NPSSO: 400,
-    LINK_ERROR_AUTH_FAILED: 401,
-    LINK_ERROR_MISMATCH: 409,
-    LINK_ERROR_UNVERIFIED: 409,
+router = APIRouter(tags=[ACCOUNT_TAG])
+
+
+_ERROR_STATUS: Final = {
+    LINK_ERROR_INVALID_NPSSO: HTTPStatus.BAD_REQUEST,
+    LINK_ERROR_AUTH_FAILED: HTTPStatus.UNAUTHORIZED,
+    LINK_ERROR_MISMATCH: HTTPStatus.CONFLICT,
+    LINK_ERROR_UNVERIFIED: HTTPStatus.CONFLICT,
 }
-LINK_ERROR_MESSAGES = {
-    LINK_ERROR_MISMATCH: "emails do not match",
-    LINK_ERROR_UNVERIFIED: "PSN email is not verified",
-    LINK_ERROR_AUTH_FAILED: "PSN authentication failed",
-}
+VERIFIED_CALLER_MESSAGE: Final = "psn_link requires a verified caller (claims.email must be set)"
 
 
 class LinkErrorDetail(BaseModel):
-    """The ``detail`` of a refused ``POST /psn/link``: ``error`` is stable, ``message`` may change wording."""
-
     error: str
     message: str
 
 
 class LinkRequest(BaseModel):
-    """The ``POST /psn/link`` request body."""
-
     npsso: str
 
 
 class LinkResponse(BaseModel):
-    """The ``POST /psn/link`` response body."""
-
     linked: bool
     psn: PsnSummary
 
 
-@router.post("/psn/link", responses={**BEARER_ERROR_RESPONSES, 400: BAD_REQUEST_RESPONSE, 409: CONFLICT_RESPONSE})
+@router.post(PSN_LINK_PATH, responses=BAD_REQUEST_OR_CONFLICT_RESPONSES)
 async def psn_link(
     body: LinkRequest,
     request: Request,
@@ -82,7 +80,7 @@ async def psn_link(
     redis_adapter = request.app.state.redis_adapter
     recorder: ActionRecorder = request.app.state.audit_repository
 
-    assert claims.email is not None, "psn_link requires a verified caller (claims.email must be set)"
+    assert claims.email is not None, VERIFIED_CALLER_MESSAGE
 
     async with recorded(recorder, claims.sub, ACTION_LINK_REQUESTED) as entry:
         try:
@@ -97,9 +95,8 @@ async def psn_link(
             )
         except LinkError as exc:
             entry.detail = exc.kind
-            status_code = _ERROR_STATUS.get(exc.kind, 400)
-            message = LINK_ERROR_MESSAGES.get(exc.kind, str(exc))
-            detail = LinkErrorDetail(error=exc.kind, message=message).model_dump()
+            status_code = _ERROR_STATUS.get(exc.kind, HTTPStatus.BAD_REQUEST)
+            detail = LinkErrorDetail(error=exc.kind, message=str(exc)).model_dump()
             raise HTTPException(status_code=status_code, detail=detail) from exc
 
     return LinkResponse(
@@ -111,7 +108,7 @@ async def psn_link(
     )
 
 
-@router.delete("/psn/link", status_code=204, responses={**BEARER_ERROR_RESPONSES})
+@router.delete(PSN_LINK_PATH, status_code=HTTPStatus.NO_CONTENT, responses=BEARER_ERROR_RESPONSES)
 async def psn_unlink(
     request: Request,
     claims: Annotated[TokenClaims, Depends(require_verified_caller)],
@@ -148,9 +145,8 @@ async def psn_unlink(
         await unlink_account(claims.sub, repository=repository, token_crypto=token_crypto, redis=redis_adapter)
         await library_repository.clear_trophy_progress(claims.sub)
         await refresh_schedules_repository.delete(claims.sub)
-    return Response(status_code=204)
+    return Response(status_code=HTTPStatus.NO_CONTENT)
 
 
 def _iso(value: datetime | None) -> str | None:
-    """Render a datetime as ISO-8601, or ``None``."""
     return value.isoformat() if value is not None else None

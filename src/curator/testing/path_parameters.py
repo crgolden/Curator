@@ -1,4 +1,6 @@
-ALLOWED_PATH_PARAMETERS = {
+from typing import Final
+
+ALLOWED_PATH_PARAMETERS: Final = {
     "console_id",
     "definition_id",
     "device_id",

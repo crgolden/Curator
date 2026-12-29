@@ -1,11 +1,7 @@
-"""Tests for SocialClient, using a hand-written fake session (no network, no credentials).
-
-Ported from ``psnpy``'s ``test_social.py``/``test_capabilities.py``.
-"""
-
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 
 import pytest
 
@@ -21,6 +17,7 @@ from curator.psn._graphql import (
 from curator.psn._identity import (
     ACCOUNT_ID_KEY,
     MY_ACCOUNT_URL,
+    NO_ONLINE_ID_MESSAGE,
     ONLINE_ID_KEY,
     PROFILE_KEY,
     SELF_PATH_ID,
@@ -48,7 +45,6 @@ from curator.psn.social_client import (
     ACCOUNT_DEVICES_KEY,
     ACTIVATION_DATE_KEY,
     ACTIVATION_TYPE_KEY,
-    ADD_ONS_DOMAIN,
     AVATAR_URL_KEY,
     AVATAR_URLS_KEY,
     BLOCK_LIST_KEY,
@@ -61,12 +57,13 @@ from curator.psn.social_client import (
     FRIEND_RELATION_KEY,
     FRIENDS_COUNT_KEY,
     FRIENDS_KEY,
-    FULL_GAMES_DOMAIN,
+    FRIENDSHIP_TARGET_REQUIRED_MESSAGE,
     GAME_DOMAIN_SEARCH_HASH,
     GAME_SEARCH_CONTEXT,
     GROUP_ID_KEY,
     GROUPS_KEY,
     INCLUDE_FIELDS_PARAM,
+    IS_BLOCKED_TARGET_REQUIRED_MESSAGE,
     IS_OFFICIALLY_VERIFIED_KEY,
     IS_PS_PLUS_KEY,
     LIMIT_PARAM,
@@ -88,6 +85,7 @@ from curator.psn.social_client import (
     SOCIAL_SEARCH_CONTEXT,
     UNIVERSAL_CONTEXT_SEARCH_KEY,
     UNIVERSAL_DOMAIN_SEARCH_KEY,
+    GameSearchDomain,
     SocialClient,
     available_to_play_url,
     blocks_url,
@@ -97,8 +95,8 @@ from curator.psn.social_client import (
     received_requests_url,
     share_profile_url,
 )
-from curator.psn.title_platform import PS4, PS5
-from test_values import (
+from curator.psn.title_platform import ConsolePlatform
+from curator.testing.generated import (
     lowercase_token,
     new_account_id,
     new_concept_id,
@@ -113,6 +111,7 @@ from test_values import (
     new_store_product_id,
     new_utc_instant,
 )
+from curator.testing.message_patterns import exactly
 
 
 class FakeResponse:
@@ -124,12 +123,6 @@ class FakeResponse:
 
 
 class FakeSession:
-    """Answers by exact URL, and GraphQL calls by operation name. A list body is a queue of pages.
-
-    Any account's online id resolves from ``online_ids``; the devices list is the account URL read with
-    ``includeFields``, and the caller's own account id is the same URL read without it.
-    """
-
     def __init__(self, *, own_account_id=None, routes=None, operations=None, online_ids=None, devices_body=None):
         self.own_account_id = own_account_id or new_account_id()
         self._routes = dict(routes or {})
@@ -147,7 +140,7 @@ class FakeSession:
             return FakeResponse({ACCOUNT_ID_KEY: self.own_account_id})
         if url == GRAPHQL_URL:
             body = self._operations.get(params[OPERATION_NAME_PARAM], {})
-            return FakeResponse((body.pop(0) if body else {}) if isinstance(body, list) else body)
+            return FakeResponse(next(body, {}) if isinstance(body, Iterator) else body)
         for account_id, online_id in self._online_ids.items():
             if url == profiles_url(account_id):
                 return FakeResponse({ONLINE_ID_KEY: online_id})
@@ -235,8 +228,19 @@ async def test_friendship_maps_fields():
 async def test_friendship_requires_a_target():
     client = SocialClient(FakeSession())
 
-    with pytest.raises(ValueError, match="requires a target"):
+    with pytest.raises(ValueError, match=exactly(FRIENDSHIP_TARGET_REQUIRED_MESSAGE)):
         await client.friendship()
+
+
+async def test_profile_of_an_account_with_no_online_id_is_refused():
+    session = FakeSession()
+    session._online_ids[session.own_account_id] = None
+    client = SocialClient(session)
+
+    with pytest.raises(LookupError) as refused:
+        await client.profile()
+
+    assert str(refused.value) == NO_ONLINE_ID_MESSAGE
 
 
 async def test_profile_never_hydrates_personal_detail():
@@ -273,14 +277,14 @@ async def test_is_blocked_false_for_an_unlisted_account():
 async def test_is_blocked_requires_a_target():
     client = SocialClient(FakeSession())
 
-    with pytest.raises(ValueError, match="requires a target"):
+    with pytest.raises(ValueError, match=exactly(IS_BLOCKED_TARGET_REQUIRED_MESSAGE)):
         await client.is_blocked()
 
 
 async def test_devices_maps_fields():
     expected = AccountDevice(
         device_id=new_device_id(),
-        device_type=PS5,
+        device_type=ConsolePlatform.PS5,
         device_name=new_game_title(),
         activation_type=lowercase_token(),
         activation_date=new_utc_instant().isoformat(),
@@ -332,7 +336,6 @@ async def test_universal_search_players_maps_first_page():
 
 
 def _domain(domain, search_results, *, next_cursor=None):
-    """One entry of ``data.universalContextSearch.results``, in the gateway's own shape."""
     return {DOMAIN_KEY: domain, SEARCH_RESULTS_KEY: list(search_results), NEXT_KEY: next_cursor}
 
 
@@ -341,24 +344,21 @@ def _context_search(domains):
 
 
 def _domain_page(search_results, *, next_cursor=None):
-    """One ``metGetDomainSearchResults`` response, which nests under a different key from the context one."""
     return {DATA_KEY: {UNIVERSAL_DOMAIN_SEARCH_KEY: {SEARCH_RESULTS_KEY: list(search_results), NEXT_KEY: next_cursor}}}
 
 
 def _game_hit(result, *, item_id=None):
-    """One ``searchResults`` entry: a wrapper carrying its own id plus the ``result`` node under it."""
     return {ID_KEY: item_id or new_opaque_token(), RESULT_KEY: result}
 
 
 def _concept(name=None):
-    """A concept result node in the shape ``psnawp``'s ``games_search_datatypes`` declares."""
     title = name or new_game_title()
     return {
         TYPENAME_KEY: lowercase_token(),
         ID_KEY: new_concept_id(),
         NAME_KEY: title,
         INVARIANT_NAME_KEY: title,
-        PLATFORMS_KEY: [PS5],
+        PLATFORMS_KEY: [ConsolePlatform.PS5],
         MEDIA_KEY: [{ROLE_KEY: GAMEHUB_COVER_ART_ROLE, TYPE_KEY: IMAGE_MEDIA_TYPE, URL_KEY: new_cover_image_url()}],
         CLASSIFICATION_KEY: lowercase_token(),
     }
@@ -367,7 +367,7 @@ def _concept(name=None):
 def _games_session(domains, *, pages=None):
     operations = {CONTEXT_SEARCH_OPERATION: _context_search(domains)}
     if pages is not None:
-        operations[DOMAIN_SEARCH_OPERATION] = pages
+        operations[DOMAIN_SEARCH_OPERATION] = iter(pages)
     return FakeSession(operations=operations)
 
 
@@ -380,12 +380,9 @@ def _domain_search_calls(session):
 
 
 async def test_universal_search_games_reads_the_title_from_the_result_node_not_the_search_item():
-    """The search item carries an ``id`` of its own beside the ``result`` node it wraps. Reading the
-    wrapper yields an id nothing joins on and no title at all, which is how an earlier pass got ids right
-    and ``None`` for every name."""
     node = _concept()
     wrapper_id = new_opaque_token()
-    client = SocialClient(_games_session([_domain(FULL_GAMES_DOMAIN, [_game_hit(node, item_id=wrapper_id)])]))
+    client = SocialClient(_games_session([_domain(GameSearchDomain.FULL_GAMES, [_game_hit(node, item_id=wrapper_id)])]))
 
     results = await client.universal_search_games(node[NAME_KEY])
 
@@ -394,12 +391,13 @@ async def test_universal_search_games_reads_the_title_from_the_result_node_not_t
 
 
 async def test_universal_search_games_selects_the_container_by_its_domain_label_not_its_position():
-    """PSNAWP indexes this list positionally (FULL_GAMES = 0). Nothing in the payload promises that order,
-    so the add-ons container arriving first must not be served as the full-games result."""
     full_game = _concept()
     client = SocialClient(
         _games_session(
-            [_domain(ADD_ONS_DOMAIN, [_game_hit(_concept())]), _domain(FULL_GAMES_DOMAIN, [_game_hit(full_game)])]
+            [
+                _domain(GameSearchDomain.ADD_ONS, [_game_hit(_concept())]),
+                _domain(GameSearchDomain.FULL_GAMES, [_game_hit(full_game)]),
+            ]
         )
     )
 
@@ -412,31 +410,31 @@ async def test_universal_search_games_reads_the_add_ons_domain_when_asked_for_it
     add_on = _concept()
     client = SocialClient(
         _games_session(
-            [_domain(FULL_GAMES_DOMAIN, [_game_hit(_concept())]), _domain(ADD_ONS_DOMAIN, [_game_hit(add_on)])]
+            [
+                _domain(GameSearchDomain.FULL_GAMES, [_game_hit(_concept())]),
+                _domain(GameSearchDomain.ADD_ONS, [_game_hit(add_on)]),
+            ]
         )
     )
 
-    results = await client.universal_search_games(add_on[NAME_KEY], domain=ADD_ONS_DOMAIN)
+    results = await client.universal_search_games(add_on[NAME_KEY], domain=GameSearchDomain.ADD_ONS)
 
     assert [result.name for result in results] == [add_on[NAME_KEY]]
 
 
 async def test_universal_search_games_returns_nothing_when_psn_sends_no_container_for_that_domain():
-    """Indexing the list positionally raises IndexError here; matching the label degrades to empty."""
-    client = SocialClient(_games_session([_domain(FULL_GAMES_DOMAIN, [_game_hit(_concept())])]))
+    client = SocialClient(_games_session([_domain(GameSearchDomain.FULL_GAMES, [_game_hit(_concept())])]))
 
-    results = await client.universal_search_games(lowercase_token(), domain=ADD_ONS_DOMAIN)
+    results = await client.universal_search_games(lowercase_token(), domain=GameSearchDomain.ADD_ONS)
 
     assert results == []
 
 
 async def test_universal_search_games_reads_the_concepts_default_product_id():
-    """A ``MobileGames`` hit's own id is a concept id; the store product id hangs off ``defaultProduct``,
-    and a mapper that skipped it left the caller with no id in the ``store_product_id`` space at all."""
     expected_product_id = new_store_product_id()
     node = _concept()
     node[DEFAULT_PRODUCT_KEY] = {ID_KEY: expected_product_id}
-    client = SocialClient(_games_session([_domain(FULL_GAMES_DOMAIN, [_game_hit(node)])]))
+    client = SocialClient(_games_session([_domain(GameSearchDomain.FULL_GAMES, [_game_hit(node)])]))
 
     results = await client.universal_search_games(lowercase_token())
 
@@ -444,11 +442,9 @@ async def test_universal_search_games_reads_the_concepts_default_product_id():
 
 
 async def test_universal_search_games_pages_past_the_first_page_to_satisfy_the_limit():
-    """PSN's first page carries far fewer hits than the domain total (``"GTA"``: 15 of 32), so a limit
-    above the page size silently under-answered before this."""
     first, second = _concept(), _concept()
     session = _games_session(
-        [_domain(FULL_GAMES_DOMAIN, [_game_hit(first)], next_cursor=new_opaque_token())],
+        [_domain(GameSearchDomain.FULL_GAMES, [_game_hit(first)], next_cursor=new_opaque_token())],
         pages=[_domain_page([_game_hit(second)])],
     )
 
@@ -458,10 +454,8 @@ async def test_universal_search_games_pages_past_the_first_page_to_satisfy_the_l
 
 
 async def test_game_paging_uses_the_games_hash_not_the_one_player_paging_uses():
-    """An unverified persisted hash answers 200 with a body the parser reads as "no results", so a games
-    page fetched under the social domain's hash would look like the search simply ran out."""
     session = _games_session(
-        [_domain(FULL_GAMES_DOMAIN, [_game_hit(_concept())], next_cursor=new_opaque_token())],
+        [_domain(GameSearchDomain.FULL_GAMES, [_game_hit(_concept())], next_cursor=new_opaque_token())],
         pages=[_domain_page([_game_hit(_concept())])],
     )
 
@@ -474,38 +468,36 @@ async def test_game_paging_uses_the_games_hash_not_the_one_player_paging_uses():
 
 async def test_game_paging_names_the_domain_being_read_not_a_fixed_one():
     session = _games_session(
-        [_domain(ADD_ONS_DOMAIN, [_game_hit(_concept())], next_cursor=new_opaque_token())],
+        [_domain(GameSearchDomain.ADD_ONS, [_game_hit(_concept())], next_cursor=new_opaque_token())],
         pages=[_domain_page([_game_hit(_concept())])],
     )
 
     await SocialClient(session).universal_search_games(
-        lowercase_token(), domain=ADD_ONS_DOMAIN, limit=new_small_count() + 1
+        lowercase_token(), domain=GameSearchDomain.ADD_ONS, limit=new_small_count() + 1
     )
 
     [paging_call] = _domain_search_calls(session)
-    assert json.loads(paging_call[1][VARIABLES_PARAM])[SEARCH_DOMAIN_VARIABLE] == ADD_ONS_DOMAIN
+    assert json.loads(paging_call[1][VARIABLES_PARAM])[SEARCH_DOMAIN_VARIABLE] == GameSearchDomain.ADD_ONS
 
 
 async def test_game_paging_stops_when_psn_runs_out_rather_than_looping_on_a_stale_cursor():
     cursor = new_opaque_token()
     only = _concept()
     session = _games_session(
-        [_domain(FULL_GAMES_DOMAIN, [_game_hit(only)], next_cursor=cursor)],
-        pages=[_domain_page([], next_cursor=cursor)],
+        [_domain(GameSearchDomain.FULL_GAMES, [_game_hit(only)], next_cursor=cursor)],
+        pages=[_domain_page([], next_cursor=cursor), _domain_page([_game_hit(_concept())], next_cursor=cursor)],
     )
 
     results = await SocialClient(session).universal_search_games(lowercase_token(), limit=new_small_count() + 1)
 
     assert [result.name for result in results] == [only[NAME_KEY]]
-    assert len(_domain_search_calls(session)) == 1
+    [_only_page_asked_for] = _domain_search_calls(session)
 
 
 async def test_game_paging_stops_at_the_page_cap_even_while_psn_still_offers_more():
-    """Every page is a request on one user's own PSN token. An uncapped paginated fetch is how the admin
-    OpenCritic sweep once spent a whole day's quota on its first run."""
     cursor = new_opaque_token()
     session = _games_session(
-        [_domain(FULL_GAMES_DOMAIN, [_game_hit(_concept())], next_cursor=cursor)],
+        [_domain(GameSearchDomain.FULL_GAMES, [_game_hit(_concept())], next_cursor=cursor)],
         pages=[
             _domain_page([_game_hit(_concept())], next_cursor=cursor)
             for _ in range(MAX_GAME_SEARCH_PAGES + new_small_count())
@@ -520,9 +512,10 @@ async def test_game_paging_stops_at_the_page_cap_even_while_psn_still_offers_mor
 
 
 async def test_universal_search_games_does_not_page_when_the_first_page_already_meets_the_limit():
-    session = _games_session([_domain(FULL_GAMES_DOMAIN, [_game_hit(_concept())], next_cursor=new_opaque_token())])
+    hits = [_game_hit(_concept())]
+    session = _games_session([_domain(GameSearchDomain.FULL_GAMES, hits, next_cursor=new_opaque_token())])
 
-    await SocialClient(session).universal_search_games(lowercase_token(), limit=1)
+    await SocialClient(session).universal_search_games(lowercase_token(), limit=len(hits))
 
     assert _domain_search_calls(session) == []
 
@@ -530,7 +523,7 @@ async def test_universal_search_games_does_not_page_when_the_first_page_already_
 async def test_universal_search_games_falls_back_to_the_invariant_name_when_the_locale_carries_none():
     node = _concept()
     node[NAME_KEY] = None
-    client = SocialClient(_games_session([_domain(FULL_GAMES_DOMAIN, [_game_hit(node)])]))
+    client = SocialClient(_games_session([_domain(GameSearchDomain.FULL_GAMES, [_game_hit(node)])]))
 
     results = await client.universal_search_games(node[INVARIANT_NAME_KEY])
 
@@ -540,13 +533,13 @@ async def test_universal_search_games_falls_back_to_the_invariant_name_when_the_
 async def test_universal_search_games_maps_platforms_classification_and_price():
     base_price, discounted_price = lowercase_token(), lowercase_token()
     node = _concept()
-    node[PLATFORMS_KEY] = [PS4, PS5]
+    node[PLATFORMS_KEY] = [ConsolePlatform.PS4, ConsolePlatform.PS5]
     node[PRICE_KEY] = {BASE_PRICE_KEY: base_price, DISCOUNTED_PRICE_KEY: discounted_price, IS_FREE_KEY: False}
-    client = SocialClient(_games_session([_domain(FULL_GAMES_DOMAIN, [_game_hit(node)])]))
+    client = SocialClient(_games_session([_domain(GameSearchDomain.FULL_GAMES, [_game_hit(node)])]))
 
     result = (await client.universal_search_games(lowercase_token()))[0]
 
-    assert result.platforms == (PS4, PS5)
+    assert result.platforms == (ConsolePlatform.PS4, ConsolePlatform.PS5)
     assert result.classification == node[CLASSIFICATION_KEY]
     assert (result.price, result.discounted_price, result.is_free) == (base_price, discounted_price, False)
 
@@ -558,7 +551,7 @@ async def test_universal_search_games_resolves_cover_art_by_role_preference_not_
         {ROLE_KEY: lowercase_token().upper(), TYPE_KEY: IMAGE_MEDIA_TYPE, URL_KEY: new_cover_image_url()},
         {ROLE_KEY: GAMEHUB_COVER_ART_ROLE, TYPE_KEY: IMAGE_MEDIA_TYPE, URL_KEY: expected_cover_url},
     ]
-    client = SocialClient(_games_session([_domain(FULL_GAMES_DOMAIN, [_game_hit(node)])]))
+    client = SocialClient(_games_session([_domain(GameSearchDomain.FULL_GAMES, [_game_hit(node)])]))
 
     result = (await client.universal_search_games(lowercase_token()))[0]
 
@@ -568,7 +561,7 @@ async def test_universal_search_games_resolves_cover_art_by_role_preference_not_
 async def test_universal_search_games_caps_the_page_at_the_requested_limit():
     requested_limit = new_small_count()
     hits = [_game_hit(_concept()) for _ in range(requested_limit + new_small_count())]
-    client = SocialClient(_games_session([_domain(FULL_GAMES_DOMAIN, hits)]))
+    client = SocialClient(_games_session([_domain(GameSearchDomain.FULL_GAMES, hits)]))
 
     results = await client.universal_search_games(lowercase_token(), limit=requested_limit)
 
@@ -576,9 +569,6 @@ async def test_universal_search_games_caps_the_page_at_the_requested_limit():
 
 
 async def test_universal_search_games_sends_the_game_context_and_a_hash_the_social_search_does_not_use():
-    """Same operation name as the player search under a different context and a different persisted hash.
-    Sending the social hash with the game context returns the wrong domain set, and nothing in the
-    response says so."""
     session = FakeSession(operations={CONTEXT_SEARCH_OPERATION: _context_search([])})
     client = SocialClient(session)
 

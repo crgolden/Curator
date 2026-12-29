@@ -1,20 +1,8 @@
-"""Async client for PSN social-graph and profile data, plus the mobile gateway's universal search.
-
-No persistence anywhere in this module -- PSN is the source of truth for the social graph; every method
-here is a live passthrough.
-
-``metGetContextSearchResults`` is a **universal** search whose domain is the ``searchContext`` variable,
-not a player search: :meth:`SocialClient.universal_search_players` and
-:meth:`SocialClient.universal_search_games` are the same operation under two contexts and two persisted
-hashes. It runs against the authenticated mobile gateway (``m.np.playstation.com``), which is a different
-service from the anonymous storefront (``web.np.playstation.com``) that :mod:`curator.psn.store_client`
-calls; their persisted-query hashes are not interchangeable, and the storefront has no search at all.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Callable, Coroutine
-from typing import Any, Final, Literal
+from enum import StrEnum
+from typing import Any, Final
 
 from curator.psn import _identity
 from curator.psn._graphql import DATA_KEY, run_persisted_query
@@ -52,12 +40,15 @@ from curator.psn.models import (
     SocialUser,
 )
 from curator.psn.session import PsnSession
+from curator.psn.store_client import DEFAULT_LOCALE
 
 GAMING_LOUNGE_URI: Final = "https://m.np.playstation.com/api/gamingLoungeGroups/v1"
 CPSS_URI: Final = "https://m.np.playstation.com/api/cpss"
 
 MAX_CHAT_GROUPS: Final = 200
-"""The most chat groups one membership read returns; the bound is quota, not recursion."""
+MAX_FRIENDS: Final = 1000
+DEFAULT_SEARCH_LIMIT: Final = 20
+MAX_PLAYER_PAGE_SIZE: Final = 20
 
 FRIENDS_KEY: Final = "friends"
 BLOCK_LIST_KEY: Final = "blockList"
@@ -70,12 +61,20 @@ MUTUAL_FRIENDS_COUNT_KEY: Final = "mutualFriendsCount"
 GROUPS_KEY: Final = "groups"
 GROUP_ID_KEY: Final = "groupId"
 LIMIT_PARAM: Final = "limit"
+OFFSET_PARAM: Final = "offset"
+PLATFORM_PARAM: Final = "platform"
+GROUP_MEMBERS_FIELD: Final = "members"
 
 ABOUT_ME_KEY: Final = "aboutMe"
 AVATAR_URLS_KEY: Final = "avatarUrls"
 AVATAR_URL_KEY: Final = "avatarUrl"
 LANGUAGES_USED_KEY: Final = "languagesUsed"
 IS_OFFICIALLY_VERIFIED_KEY: Final = "isOfficiallyVerified"
+LEGACY_PROFILE_FIELDS: Final = (
+    "npId,onlineId,accountId,avatarUrls,plus,aboutMe,languagesUsed,"
+    "isOfficiallyVerified,personalDetail(@default,profilePictureUrls),"
+    "personalDetailSharing"
+)
 
 ACCOUNT_DEVICES_KEY: Final = "accountDevices"
 DEVICE_ID_KEY: Final = "deviceId"
@@ -85,6 +84,8 @@ ACTIVATION_TYPE_KEY: Final = "activationType"
 ACTIVATION_DATE_KEY: Final = "activationDate"
 DEACTIVATION_DATE_KEY: Final = "deactivationDate"
 INCLUDE_FIELDS_PARAM: Final = "includeFields"
+DEVICE_FIELDS: Final = "device,systemData"
+DEVICE_PLATFORMS: Final = "PS5,PS4,PS3,PSVita"
 
 SHARE_URL_KEY: Final = "shareUrl"
 SHARE_IMAGE_URL_KEY: Final = "shareImageUrl"
@@ -106,6 +107,7 @@ SEARCH_DOMAIN_VARIABLE: Final = "searchDomain"
 PAGE_SIZE_VARIABLE: Final = "pageSize"
 PAGE_OFFSET_VARIABLE: Final = "pageOffset"
 NEXT_CURSOR_VARIABLE: Final = "nextCursor"
+DISPLAY_TITLE_LOCALE_VARIABLE: Final = "displayTitleLocale"
 
 _SEARCH_COMMON_HEADERS = {
     "accept": "application/json",
@@ -130,23 +132,23 @@ _OP_DOMAIN_SEARCH_GAME = (DOMAIN_SEARCH_OPERATION, GAME_DOMAIN_SEARCH_HASH)
 SOCIAL_SEARCH_CONTEXT: Final = "MobileUniversalSearchSocial"
 GAME_SEARCH_CONTEXT: Final = "MobileUniversalSearchGame"
 
-GameSearchDomain = Literal["MobileGames", "MobileAddOns"]
 
-FULL_GAMES_DOMAIN: Final[GameSearchDomain] = "MobileGames"
-ADD_ONS_DOMAIN: Final[GameSearchDomain] = "MobileAddOns"
+class GameSearchDomain(StrEnum):
+    FULL_GAMES = "MobileGames"
+    ADD_ONS = "MobileAddOns"
+
+
+PLAYER_SEARCH_DOMAIN: Final = "SocialAllAccounts"
 
 MAX_GAME_SEARCH_PAGES: Final = 3
-"""How many pages :meth:`SocialClient.universal_search_games` may fetch beyond the first.
 
-Bounds spend, not recursion -- the loop already terminates on its own. Every page is a request to the
-authenticated mobile gateway on one user's token, and an uncapped paginated fetch is how the admin
-OpenCritic sweep once burned a whole day's quota on its first run; ``AdminRefreshMaxPages`` is that
-incident's named constant and this is the same shape.
-
-Three is what it takes to satisfy the largest ``limit`` ``GET /library/manual/search`` accepts (50)
-against the smallest first page PSN has been observed to return (15, measured on ``"GTA"``); it has
-returned 48 on other terms, where one extra page is already more than enough.
-"""
+FRIENDSHIP_TARGET_REQUIRED_MESSAGE: Final = "friendship() requires a target user (online_id or account_id)."
+IS_BLOCKED_TARGET_REQUIRED_MESSAGE: Final = "is_blocked() requires a target user (online_id or account_id)."
+FRIENDSHIP_SUMMARY_URL: Final = "{friend_url}/summary"
+BLOCKS_URL: Final = f"{PROFILE_URI}/{SELF_PATH_ID}/blocks"
+AVAILABLE_TO_PLAY_URL: Final = "{friends_url}/subscribing/availableToPlay"
+MY_CHAT_GROUPS_URL: Final = f"{GAMING_LOUNGE_URI}/members/{SELF_PATH_ID}/{GROUPS_KEY}"
+SHARE_PROFILE_URL: Final = CPSS_URI + "/v1/share/profile/{account_id}"
 
 
 def friends_url(path_id: str) -> str:
@@ -158,15 +160,15 @@ def friend_url(account_id: str) -> str:
 
 
 def friendship_summary_url(account_id: str) -> str:
-    return f"{friend_url(account_id)}/summary"
+    return FRIENDSHIP_SUMMARY_URL.format(friend_url=friend_url(account_id))
 
 
 def blocks_url() -> str:
-    return f"{PROFILE_URI}/{SELF_PATH_ID}/blocks"
+    return BLOCKS_URL
 
 
 def available_to_play_url() -> str:
-    return f"{friends_url(SELF_PATH_ID)}/subscribing/availableToPlay"
+    return AVAILABLE_TO_PLAY_URL.format(friends_url=friends_url(SELF_PATH_ID))
 
 
 def received_requests_url() -> str:
@@ -174,19 +176,14 @@ def received_requests_url() -> str:
 
 
 def my_chat_groups_url() -> str:
-    return f"{GAMING_LOUNGE_URI}/members/{SELF_PATH_ID}/{GROUPS_KEY}"
+    return MY_CHAT_GROUPS_URL
 
 
 def share_profile_url(account_id: str) -> str:
-    return f"{CPSS_URI}/v1/share/profile/{account_id}"
+    return SHARE_PROFILE_URL.format(account_id=account_id)
 
 
 def _profile(data: dict[str, Any]) -> Profile:
-    """Map a legacy community-profile response to our :class:`~curator.psn.models.Profile`.
-
-    ``personal_detail`` is deliberately left ``None`` regardless of what the response contains -- see the
-    privacy-by-design note above :class:`~curator.psn.models.AccountDetails` in ``models.py``.
-    """
     raw_profile = data.get(PROFILE_KEY)
     profile: dict[str, Any] = raw_profile if isinstance(raw_profile, dict) else {}
     avatars = profile.get(AVATAR_URLS_KEY) or []
@@ -204,7 +201,6 @@ def _profile(data: dict[str, Any]) -> Profile:
 
 
 def _player_search_result(item: dict[str, Any]) -> PlayerSearchResult:
-    """Map a raw PSN universal-search user item to our :class:`~curator.psn.models.PlayerSearchResult`."""
     player = item.get(RESULT_KEY) or {}
     return PlayerSearchResult(
         account_id=player.get(ACCOUNT_ID_KEY),
@@ -216,14 +212,6 @@ def _player_search_result(item: dict[str, Any]) -> PlayerSearchResult:
 
 
 def _game_search_result(item: dict[str, Any]) -> GameSearchResult:
-    """Map one raw ``searchResults`` entry to our :class:`~curator.psn.models.GameSearchResult`.
-
-    Reads the nested ``result`` node rather than the enclosing item, which carries a composite ``id`` of
-    its own that joins to nothing -- see :class:`~curator.psn.models.GameSearchResult`. A ``Concept`` and
-    a ``Product`` node carry the same field names for everything read here except ``defaultProduct``,
-    which only a concept has, so one mapper covers both; ``invariantName`` is the fallback title, being
-    the untranslated form PSN sends when the locale has no ``name``.
-    """
     result = item.get(RESULT_KEY) or {}
     price = result.get(PRICE_KEY) or {}
     default_product = result.get(DEFAULT_PRODUCT_KEY) or {}
@@ -242,13 +230,6 @@ def _game_search_result(item: dict[str, Any]) -> GameSearchResult:
 
 
 def _domain_container(results_by_domain: list[Any], domain: GameSearchDomain) -> dict[str, Any]:
-    """Pick the one result container whose own ``domain`` field names ``domain``.
-
-    Selected by that field rather than by ordinal position. PSNAWP's ``SearchDomain`` IntEnum indexes this
-    same list positionally (``FULL_GAMES = 0``, ``ADD_ONS = 1``), which matches what the live gateway
-    returned but asserts an ordering PSN never promised and raises ``IndexError`` on a short list. Matching
-    the label costs nothing and degrades to an empty result instead.
-    """
     for entry in results_by_domain:
         if isinstance(entry, dict) and entry.get(DOMAIN_KEY) == domain:
             return entry
@@ -265,11 +246,6 @@ def _domain_page(response: dict[str, Any]) -> dict[str, Any]:
 
 
 class SocialClient:
-    """PSN social-graph, profile, and device operations.
-
-    :param session: The authenticated :class:`~curator.psn.session.PsnSession` to call through.
-    """
-
     def __init__(self, session: PsnSession) -> None:
         self._session = session
 
@@ -277,23 +253,13 @@ class SocialClient:
         self,
         online_id: str | None = None,
         account_id: str | None = None,
-        limit: int = 1000,
+        limit: int = MAX_FRIENDS,
     ) -> list[SocialUser]:
-        """List a user's friends (account id + online id).
-
-        .. note::
-           Resolving each friend's online id currently costs one PSN request per friend.
-
-        :param online_id: Target user's online id; omit for the authenticated user.
-        :param account_id: Target user's account id.
-        :param limit: Maximum number of friends to return (PSN caps this at 1000).
-        :returns: A list of :class:`~curator.psn.models.SocialUser`.
-        """
         return await self._session.run_with_reauth(lambda: self._friends(online_id, account_id, limit))
 
     async def _friends(self, online_id: str | None, account_id: str | None, limit: int) -> list[SocialUser]:
         path_id = await _identity.path_account_id(self._session, online_id, account_id)
-        response = (await self._session.get(friends_url(path_id), params={LIMIT_PARAM: min(1000, limit)})).json()
+        response = (await self._session.get(friends_url(path_id), params={LIMIT_PARAM: min(MAX_FRIENDS, limit)})).json()
         friend_ids = response.get(FRIENDS_KEY) or []
         return [
             SocialUser(account_id=fid, online_id=await _identity.online_id_for(self._session, fid))
@@ -301,10 +267,6 @@ class SocialClient:
         ]
 
     async def blocked(self) -> list[SocialUser]:
-        """List the authenticated user's blocked accounts.
-
-        :returns: A list of :class:`~curator.psn.models.SocialUser`.
-        """
         return await self._session.run_with_reauth(self._blocked)
 
     async def _blocked(self) -> list[SocialUser]:
@@ -315,10 +277,6 @@ class SocialClient:
         ]
 
     async def available_to_play(self) -> list[SocialUser]:
-        """List the friends on the authenticated user's "Notify when available" subscription list.
-
-        :returns: A list of :class:`~curator.psn.models.SocialUser`.
-        """
         return await self._session.run_with_reauth(self._available_to_play)
 
     async def _available_to_play(self) -> list[SocialUser]:
@@ -333,10 +291,6 @@ class SocialClient:
         ]
 
     async def friend_requests(self) -> list[SocialUser]:
-        """List the friend requests the authenticated user has received.
-
-        :returns: A list of :class:`~curator.psn.models.SocialUser`.
-        """
         return await self._session.run_with_reauth(self._friend_requests)
 
     async def _friend_requests(self) -> list[SocialUser]:
@@ -351,17 +305,8 @@ class SocialClient:
         ]
 
     async def friendship(self, online_id: str | None = None, account_id: str | None = None) -> Friendship:
-        """Get the authenticated user's friendship standing with another user.
-
-        A target is required -- friendship is always relative to another account, never yourself.
-
-        :param online_id: Target user's online id.
-        :param account_id: Target user's account id.
-        :returns: The :class:`~curator.psn.models.Friendship`.
-        :raises ValueError: If neither ``online_id`` nor ``account_id`` is given.
-        """
         if online_id is None and account_id is None:
-            raise ValueError("friendship() requires a target user (online_id or account_id).")
+            raise ValueError(FRIENDSHIP_TARGET_REQUIRED_MESSAGE)
         return await self._session.run_with_reauth(lambda: self._friendship(online_id, account_id))
 
     async def _friendship(self, online_id: str | None, account_id: str | None) -> Friendship:
@@ -375,32 +320,18 @@ class SocialClient:
         )
 
     async def chat_group_ids(self) -> list[str]:
-        """List the ids of the chat groups the authenticated user is a member of.
-
-        :returns: Up to :data:`MAX_CHAT_GROUPS` group ids, in the order PSN lists them.
-        """
         return await self._session.run_with_reauth(self._chat_group_ids)
 
     async def _chat_group_ids(self) -> list[str]:
         response = (
             await self._session.get(
                 my_chat_groups_url(),
-                params={INCLUDE_FIELDS_PARAM: "members", LIMIT_PARAM: MAX_CHAT_GROUPS, "offset": 0},
+                params={INCLUDE_FIELDS_PARAM: GROUP_MEMBERS_FIELD, LIMIT_PARAM: MAX_CHAT_GROUPS, OFFSET_PARAM: 0},
             )
         ).json()
         return [str(group[GROUP_ID_KEY]) for group in (response.get(GROUPS_KEY) or []) if group.get(GROUP_ID_KEY)]
 
     async def profile(self, online_id: str | None = None, account_id: str | None = None) -> Profile:
-        """Get a user's legacy public profile: about-me text, avatar URLs, languages, verification status.
-
-        .. note::
-           ``personal_detail`` is never populated -- see the privacy-by-design note above
-           :class:`~curator.psn.models.AccountDetails` in ``models.py``.
-
-        :param online_id: Target user's online id; omit for the authenticated user.
-        :param account_id: Target user's account id.
-        :returns: The :class:`~curator.psn.models.Profile`.
-        """
         return await self._session.run_with_reauth(lambda: self._profile(online_id, account_id))
 
     async def _profile(self, online_id: str | None, account_id: str | None) -> Profile:
@@ -409,24 +340,15 @@ class SocialClient:
             await self._session.get(
                 legacy_profile_url(resolved_online_id),
                 params={
-                    _identity.FIELDS_PARAM: "npId,onlineId,accountId,avatarUrls,plus,aboutMe,languagesUsed,"
-                    "isOfficiallyVerified,personalDetail(@default,profilePictureUrls),"
-                    "personalDetailSharing",
+                    _identity.FIELDS_PARAM: LEGACY_PROFILE_FIELDS,
                 },
             )
         ).json()
         return _profile(data)
 
     async def is_blocked(self, online_id: str | None = None, account_id: str | None = None) -> bool:
-        """Check whether the authenticated user has blocked a specific user.
-
-        :param online_id: Target user's online id.
-        :param account_id: Target user's account id.
-        :returns: ``True`` if the target is blocked.
-        :raises ValueError: If neither ``online_id`` nor ``account_id`` is given.
-        """
         if online_id is None and account_id is None:
-            raise ValueError("is_blocked() requires a target user (online_id or account_id).")
+            raise ValueError(IS_BLOCKED_TARGET_REQUIRED_MESSAGE)
         return await self._session.run_with_reauth(lambda: self._is_blocked(online_id, account_id))
 
     async def _is_blocked(self, online_id: str | None, account_id: str | None) -> bool:
@@ -434,13 +356,7 @@ class SocialClient:
         response = (await self._session.get(blocks_url())).json()
         return target_account_id in (response.get(BLOCK_LIST_KEY) or [])
 
-    async def universal_search_players(self, query: str, limit: int = 20) -> list[PlayerSearchResult]:
-        """Run PSN's universal context search, scoped to the social domain.
-
-        :param query: The search term.
-        :param limit: Maximum number of results to return.
-        :returns: A list of :class:`~curator.psn.models.PlayerSearchResult`.
-        """
+    async def universal_search_players(self, query: str, limit: int = DEFAULT_SEARCH_LIMIT) -> list[PlayerSearchResult]:
         return await self._session.run_with_reauth(lambda: self._universal_search_players(query, limit))
 
     async def _universal_search_players(self, query: str, limit: int) -> list[PlayerSearchResult]:
@@ -450,7 +366,7 @@ class SocialClient:
             {
                 SEARCH_TERM_VARIABLE: query,
                 SEARCH_CONTEXT_VARIABLE: SOCIAL_SEARCH_CONTEXT,
-                "displayTitleLocale": "en-US",
+                DISPLAY_TITLE_LOCALE_VARIABLE: DEFAULT_LOCALE,
             },
             headers=_SEARCH_COMMON_HEADERS,
             check_errors=False,
@@ -458,7 +374,7 @@ class SocialClient:
         results_by_domain = _context_results(response)
         container = results_by_domain[0] if results_by_domain else {}
         items = list(container.get(SEARCH_RESULTS_KEY) or [])
-        next_cursor = container.get(NEXT_KEY) or ""
+        next_cursor = container.get(NEXT_KEY)
 
         while len(items) < limit and next_cursor:
             response = await run_persisted_query(
@@ -466,9 +382,9 @@ class SocialClient:
                 _OP_DOMAIN_SEARCH_SOCIAL,
                 {
                     SEARCH_TERM_VARIABLE: query,
-                    SEARCH_DOMAIN_VARIABLE: "SocialAllAccounts",
-                    "displayTitleLocale": "en-US",
-                    PAGE_SIZE_VARIABLE: min(20, limit - len(items)),
+                    SEARCH_DOMAIN_VARIABLE: PLAYER_SEARCH_DOMAIN,
+                    DISPLAY_TITLE_LOCALE_VARIABLE: DEFAULT_LOCALE,
+                    PAGE_SIZE_VARIABLE: min(MAX_PLAYER_PAGE_SIZE, limit - len(items)),
                     PAGE_OFFSET_VARIABLE: len(items),
                     NEXT_CURSOR_VARIABLE: next_cursor,
                 },
@@ -480,48 +396,30 @@ class SocialClient:
             if not page_items:
                 break
             items.extend(page_items)
-            next_cursor = container.get(NEXT_KEY) or ""
+            next_cursor = container.get(NEXT_KEY)
 
         return [_player_search_result(item) for item in items[:limit]]
 
     async def universal_search_games(
-        self, query: str, *, domain: GameSearchDomain = FULL_GAMES_DOMAIN, limit: int = 20
+        self, query: str, *, domain: GameSearchDomain = GameSearchDomain.FULL_GAMES, limit: int = DEFAULT_SEARCH_LIMIT
     ) -> list[GameSearchResult]:
-        """Run PSN's universal context search, scoped to a store domain.
-
-        The same operation as :meth:`universal_search_players` under a different ``searchContext`` and a
-        different persisted hash. Answers "does the PS Store carry a game by this name", which the
-        anonymous storefront gateway cannot: it has no search operation, so this needs the caller's own
-        PSN token.
-
-        Pages beyond the first through ``metGetDomainSearchResults`` under
-        :data:`GAME_DOMAIN_SEARCH_HASH`, which is a *different* persisted hash from the one
-        :meth:`universal_search_players` pages with -- the operation is shared, the registered document
-        per domain is not. The first page carries far fewer hits than the domain's total (``"GTA"``: 15
-        of 32 games), so without this a ``limit`` above the page size would silently under-answer. At
-        most :data:`MAX_GAME_SEARCH_PAGES` further pages are fetched, so one search can under-answer but
-        can never spend unbounded requests on the caller's token.
-
-        :param query: The search term.
-        :param domain: Which store domain to read: full games (the default) or add-ons.
-        :param limit: Maximum number of results to return; fewer come back when PSN runs out of hits or
-            the page cap is reached first.
-        :returns: A list of :class:`~curator.psn.models.GameSearchResult`, empty when PSN returned no
-            container for that domain.
-        """
         return await self._session.run_with_reauth(lambda: self._universal_search_games(query, domain, limit))
 
     async def _universal_search_games(self, query: str, domain: GameSearchDomain, limit: int) -> list[GameSearchResult]:
         response = await run_persisted_query(
             self._session,
             _OP_CONTEXT_SEARCH_GAME,
-            {SEARCH_TERM_VARIABLE: query, SEARCH_CONTEXT_VARIABLE: GAME_SEARCH_CONTEXT, "displayTitleLocale": "en-US"},
+            {
+                SEARCH_TERM_VARIABLE: query,
+                SEARCH_CONTEXT_VARIABLE: GAME_SEARCH_CONTEXT,
+                DISPLAY_TITLE_LOCALE_VARIABLE: DEFAULT_LOCALE,
+            },
             headers=_SEARCH_COMMON_HEADERS,
             check_errors=False,
         )
         container = _domain_container(_context_results(response), domain)
         items = list(container.get(SEARCH_RESULTS_KEY) or [])
-        next_cursor = container.get(NEXT_KEY) or ""
+        next_cursor = container.get(NEXT_KEY)
 
         for _page in range(MAX_GAME_SEARCH_PAGES):
             if len(items) >= limit or not next_cursor:
@@ -544,25 +442,18 @@ class SocialClient:
             if not page_items:
                 break
             items.extend(page_items)
-            next_cursor = container.get(NEXT_KEY) or ""
+            next_cursor = container.get(NEXT_KEY)
 
         return [_game_search_result(item) for item in items[:limit]]
 
     async def devices(self) -> list[AccountDevice]:
-        """List the consoles/devices registered (activated) to the authenticated account.
-
-        .. note::
-           Self-only -- PSN exposes the device list for the authenticated account only.
-
-        :returns: A list of :class:`~curator.psn.models.AccountDevice`.
-        """
         return await self._session.run_with_reauth(self._devices)
 
     async def _devices(self) -> list[AccountDevice]:
         response = (
             await self._session.get(
                 MY_ACCOUNT_URL,
-                params={INCLUDE_FIELDS_PARAM: "device,systemData", "platform": "PS5,PS4,PS3,PSVita"},
+                params={INCLUDE_FIELDS_PARAM: DEVICE_FIELDS, PLATFORM_PARAM: DEVICE_PLATFORMS},
             )
         ).json()
         devices: list[AccountDevice] = []
@@ -580,27 +471,9 @@ class SocialClient:
         return devices
 
     async def online_id(self, account_id: str) -> str | None:
-        """Resolve a PSN account id to its current online id.
-
-        Backs ``curator.profile_routes``'s cross-user identity-card lookup: the viewer's own
-        :class:`SocialClient` resolves the profile owner's already-public online id from their
-        ``psn_account_id``, without ever touching the owner's own stored token. Thin wrapper over
-        :func:`curator.psn._identity.online_id_for`, the same private resolver :meth:`friends`/
-        :meth:`blocked`/:meth:`available_to_play`/:meth:`friend_requests` already use internally.
-
-        :param account_id: The target account's PSN account id.
-        :returns: The online id, or ``None`` if PSN has none on record for this account.
-        """
         return await self._session.run_with_reauth(lambda: _identity.online_id_for(self._session, account_id))
 
     async def share_link(self) -> ProfileShareLink:
-        """Get a shareable link to the authenticated user's PSN profile, plus a QR-code image URL.
-
-        .. note::
-           Self-only -- PSN issues the share link for the authenticated account.
-
-        :returns: The :class:`~curator.psn.models.ProfileShareLink`.
-        """
         return await self._session.run_with_reauth(self._share_link)
 
     async def _share_link(self) -> ProfileShareLink:
@@ -613,11 +486,4 @@ class SocialClient:
         )
 
 
-SocialClientFactory = Callable[[str], Coroutine[Any, Any, "SocialClient"]]
-"""Builds a raw :class:`SocialClient` (never cached) for a given Identity ``sub``. Requires an existing PSN
-link. Backs two call sites: ``curator.devices_routes``'s ``devices()`` call (self-only) and
-``curator.profile_routes``'s cross-user ``profile()``/``online_id()`` calls (built from the *viewer's* own
-sub, called with the *profile owner's* ``account_id`` -- see that module's docstring). Lives alongside
-:class:`SocialClient` (rather than in ``curator.app``, where it's built) so callers can import it without
-importing ``curator.app`` -- mirrors ``curator.psn.trophy_client.TrophyClientFactory``. Named
-``DevicesClientFactory`` prior to the profile feature, when ``devices()`` was its only caller."""
+SocialClientFactory = Callable[[str], Coroutine[Any, Any, SocialClient]]

@@ -1,5 +1,3 @@
-"""Tests for PresenceClient, using a hand-written fake session (no network, no credentials)."""
-
 from __future__ import annotations
 
 from curator.psn._identity import ACCOUNT_ID_KEY, MY_ACCOUNT_URL
@@ -18,7 +16,7 @@ from curator.psn.presence_client import (
     batch_basic_presences_url,
 )
 from curator.psn.title_platform import CONSOLE_PLATFORM_IDS
-from test_values import lowercase_token, new_account_id, new_game_title, new_utc_instant
+from curator.testing.generated import lowercase_token, new_account_id, new_game_title, new_utc_instant
 
 
 class FakeResponse:
@@ -30,8 +28,6 @@ class FakeResponse:
 
 
 class FakeSession:
-    """Answers by exact URL; ``responses`` adds URLs beyond the caller's own account lookup."""
-
     def __init__(self, *, own_account_id=None, responses=None):
         self._responses = {MY_ACCOUNT_URL: {ACCOUNT_ID_KEY: own_account_id or new_account_id()}, **(responses or {})}
         self.get_calls: list[str] = []

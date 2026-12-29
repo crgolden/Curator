@@ -91,8 +91,10 @@ off the command line.
 [`dev_server.py`](dev_server.py) starts uvicorn with `--reload` against `curator.app:create_app`, and the
 interactive API docs are at `/docs`. On Windows it builds a `SelectorEventLoop`
 ([`curator._windows_event_loop`](src/curator/_windows_event_loop.py)), because psycopg's async mode needs
-`add_reader`/`add_writer`, which Windows' default `ProactorEventLoop` does not implement. `app.py` is the
-App Service entry point and is not used locally.
+`add_reader`/`add_writer`, which Windows' default `ProactorEventLoop` does not implement. It puts `src/`
+on both `sys.path` and `PYTHONPATH`, since the reload workers it spawns inherit the environment variable but
+not the parent's `sys.path`, and watches only `src/` for changes. `app.py` is the App Service entry point and
+is not used locally.
 
 Admin routes require the `curator.admin` claim in the access token.
 

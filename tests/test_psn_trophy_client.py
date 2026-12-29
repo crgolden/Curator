@@ -1,11 +1,7 @@
-"""Tests for TrophyClient, using a hand-written fake session (no network, no credentials).
-
-Ported from ``psnpy``'s ``test_capabilities.py``, split to the trophy-data subset.
-"""
-
 from __future__ import annotations
 
-import random
+from collections.abc import Iterator
+from datetime import timedelta
 
 from curator.psn._identity import ACCOUNT_ID_KEY, MY_ACCOUNT_URL, SELF_PATH_ID
 from curator.psn.models import (
@@ -18,7 +14,7 @@ from curator.psn.models import (
     TrophyGroups,
     TrophySummary,
 )
-from curator.psn.title_platform import PS4, PS5
+from curator.psn.title_platform import ConsolePlatform
 from curator.psn.trophy_client import (
     CATEGORY_KEY,
     EARNED_DATE_KEY,
@@ -60,7 +56,7 @@ from curator.psn.trophy_client import (
     user_group_trophies_url,
     user_trophy_groups_url,
 )
-from test_values import (
+from curator.testing.generated import (
     lowercase_token,
     new_account_id,
     new_game_title,
@@ -72,6 +68,10 @@ from test_values import (
     new_trophy_group_id,
     new_utc_instant,
 )
+from curator.testing.outside_values import PLAY_DURATION_FORMAT
+
+_LAST_PAGE = 0
+_MORE_PAGES = 1
 
 
 class FakeResponse:
@@ -83,8 +83,6 @@ class FakeResponse:
 
 
 class FakeSession:
-    """Answers by exact URL. A list body is a queue of pages, one popped per call."""
-
     def __init__(self, *, own_account_id=None, responses=None):
         self._responses = {MY_ACCOUNT_URL: {ACCOUNT_ID_KEY: own_account_id or new_account_id()}, **(responses or {})}
         self.get_calls: list[tuple[str, dict]] = []
@@ -92,13 +90,13 @@ class FakeSession:
     async def get(self, url, params=None, headers=None):
         self.get_calls.append((url, params or {}))
         body = self._responses[url]
-        return FakeResponse(body.pop(0) if isinstance(body, list) else body)
+        return FakeResponse(next(body) if isinstance(body, Iterator) else body)
 
     async def run_with_reauth(self, operation):
         return await operation()
 
 
-def _title_entry(name, np_communication_id, platform=PS5):
+def _title_entry(name, np_communication_id, platform=ConsolePlatform.PS5):
     return {
         TROPHY_TITLE_NAME_KEY: name,
         NP_COMMUNICATION_ID_KEY: np_communication_id,
@@ -131,19 +129,31 @@ async def test_trophy_summary_for_authenticated_user():
 async def test_trophy_titles_paginates_until_next_offset_is_zero():
     first_name, second_name = new_game_title(), new_game_title()
     pages = [
-        {TROPHY_TITLES_KEY: [_title_entry(first_name, new_np_communication_id(), PS5)], NEXT_OFFSET_KEY: 1},
-        {TROPHY_TITLES_KEY: [_title_entry(second_name, new_np_communication_id(), PS4)], NEXT_OFFSET_KEY: 0},
+        {
+            TROPHY_TITLES_KEY: [_title_entry(first_name, new_np_communication_id(), ConsolePlatform.PS5)],
+            NEXT_OFFSET_KEY: _MORE_PAGES,
+        },
+        {
+            TROPHY_TITLES_KEY: [_title_entry(second_name, new_np_communication_id(), ConsolePlatform.PS4)],
+            NEXT_OFFSET_KEY: _LAST_PAGE,
+        },
     ]
-    client = TrophyClient(FakeSession(responses={trophy_titles_url(SELF_PATH_ID): pages}))
+    client = TrophyClient(FakeSession(responses={trophy_titles_url(SELF_PATH_ID): iter(pages)}))
 
-    titles = await client.trophy_titles(limit=100)
+    titles = await client.trophy_titles()
 
-    assert [(t.name, t.platforms) for t in titles] == [(first_name, (PS5,)), (second_name, (PS4,))]
+    assert [(t.name, t.platforms) for t in titles] == [
+        (first_name, (ConsolePlatform.PS5,)),
+        (second_name, (ConsolePlatform.PS4,)),
+    ]
 
 
 async def test_trophy_titles_stops_at_its_page_cap_when_psn_never_reports_the_last_page():
     url = trophy_titles_url(SELF_PATH_ID)
-    endless = {TROPHY_TITLES_KEY: [_title_entry(new_game_title(), new_np_communication_id())], NEXT_OFFSET_KEY: 1}
+    endless = {
+        TROPHY_TITLES_KEY: [_title_entry(new_game_title(), new_np_communication_id())],
+        NEXT_OFFSET_KEY: _MORE_PAGES,
+    }
     session = FakeSession(responses={url: endless})
 
     titles = await TrophyClient(session).trophy_titles(limit=MAX_TROPHY_TITLE_PAGES + new_positive_count())
@@ -159,12 +169,12 @@ async def test_title_trophies_stops_at_its_page_cap_when_psn_never_reports_the_l
     trophy = {TROPHY_ID_KEY: new_positive_count()}
     session = FakeSession(
         responses={
-            meta_url: {TROPHIES_KEY: [trophy], NEXT_OFFSET_KEY: 1},
+            meta_url: {TROPHIES_KEY: [trophy], NEXT_OFFSET_KEY: _MORE_PAGES},
             user_group_trophies_url(SELF_PATH_ID, np_communication_id, group): {TROPHIES_KEY: [trophy]},
         }
     )
 
-    details = await TrophyClient(session).title_trophies(np_communication_id, PS5, group=group)
+    details = await TrophyClient(session).title_trophies(np_communication_id, ConsolePlatform.PS5, group=group)
 
     assert [called for called, _ in session.get_calls].count(meta_url) == MAX_TITLE_TROPHY_PAGES
     assert len(details) == MAX_TITLE_TROPHY_PAGES
@@ -172,7 +182,10 @@ async def test_title_trophies_stops_at_its_page_cap_when_psn_never_reports_the_l
 
 async def test_title_stats_stops_at_its_page_cap_when_psn_never_reports_the_last_page():
     url = title_stats_url(SELF_PATH_ID)
-    endless = {TITLES_KEY: [{TITLE_ID_KEY: new_ps4_title_id(), NAME_KEY: new_game_title()}], NEXT_OFFSET_KEY: 1}
+    endless = {
+        TITLES_KEY: [{TITLE_ID_KEY: new_ps4_title_id(), NAME_KEY: new_game_title()}],
+        NEXT_OFFSET_KEY: _MORE_PAGES,
+    }
     session = FakeSession(responses={url: endless})
 
     stats = await TrophyClient(session).title_stats(limit=MAX_TITLE_STATS_PAGES + new_positive_count())
@@ -217,7 +230,7 @@ async def test_title_trophies_merges_meta_and_progress():
                 TROPHY_EARNED_RATE_KEY: str(expected.rarity),
             }
         ],
-        NEXT_OFFSET_KEY: 0,
+        NEXT_OFFSET_KEY: _LAST_PAGE,
     }
     progress = {TROPHIES_KEY: [{TROPHY_ID_KEY: trophy_id, EARNED_KEY: True, EARNED_DATE_KEY: expected.earned_date}]}
     group = new_trophy_group_id()
@@ -230,7 +243,7 @@ async def test_title_trophies_merges_meta_and_progress():
         )
     )
 
-    details = await client.title_trophies(np_communication_id, PS5, group=group)
+    details = await client.title_trophies(np_communication_id, ConsolePlatform.PS5, group=group)
 
     assert details == [expected]
 
@@ -246,7 +259,7 @@ async def test_trophy_groups_merges_title_and_group_progress():
         TROPHY_GROUPS_KEY: [{TROPHY_GROUP_ID_KEY: group_id, TROPHY_GROUP_NAME_KEY: group_name}],
     }
     progress = {
-        TROPHY_TITLE_PLATFORM_KEY: PS5,
+        TROPHY_TITLE_PLATFORM_KEY: ConsolePlatform.PS5,
         PROGRESS_KEY: title_progress,
         TROPHY_GROUPS_KEY: [
             {TROPHY_GROUP_ID_KEY: group_id, PROGRESS_KEY: group_progress, EARNED_TROPHIES_KEY: {GOLD_KEY: earned_gold}}
@@ -261,11 +274,11 @@ async def test_trophy_groups_merges_title_and_group_progress():
         )
     )
 
-    result = await client.trophy_groups(np_communication_id, PS5)
+    result = await client.trophy_groups(np_communication_id, ConsolePlatform.PS5)
 
     assert result == TrophyGroups(
         title_name=title_name,
-        platforms=(PS5,),
+        platforms=(ConsolePlatform.PS5,),
         progress=title_progress,
         defined=TrophyCounts(),
         earned=TrophyCounts(),
@@ -278,13 +291,13 @@ async def test_trophy_groups_merges_title_and_group_progress():
 
 
 async def test_title_stats_maps_platform_category_and_duration():
-    hours, minutes, seconds = random.randint(0, 999), random.randint(0, 59), random.randint(0, 59)
+    hours, minutes, seconds = new_small_count(), new_small_count(), new_small_count()
     expected = TitleStat(
         title_id=new_ps4_title_id(),
         name=new_game_title(),
-        category=PS5,
+        category=ConsolePlatform.PS5,
         play_count=new_positive_count(),
-        play_duration_seconds=hours * 3600 + minutes * 60 + seconds,
+        play_duration_seconds=int(timedelta(hours=hours, minutes=minutes, seconds=seconds).total_seconds()),
     )
     body = {
         TITLES_KEY: [
@@ -293,10 +306,10 @@ async def test_title_stats_maps_platform_category_and_duration():
                 NAME_KEY: expected.name,
                 CATEGORY_KEY: PS5_NATIVE_GAME_CATEGORY,
                 PLAY_COUNT_KEY: expected.play_count,
-                PLAY_DURATION_KEY: f"PT{hours}H{minutes}M{seconds}S",
+                PLAY_DURATION_KEY: PLAY_DURATION_FORMAT.format(hours=hours, minutes=minutes, seconds=seconds),
             }
         ],
-        NEXT_OFFSET_KEY: 0,
+        NEXT_OFFSET_KEY: _LAST_PAGE,
     }
     client = TrophyClient(FakeSession(responses={title_stats_url(SELF_PATH_ID): body}))
 
@@ -308,7 +321,7 @@ async def test_title_stats_maps_platform_category_and_duration():
 async def test_title_stats_unknown_category_falls_back():
     body = {
         TITLES_KEY: [{TITLE_ID_KEY: new_ps4_title_id(), NAME_KEY: new_game_title(), CATEGORY_KEY: lowercase_token()}],
-        NEXT_OFFSET_KEY: 0,
+        NEXT_OFFSET_KEY: _LAST_PAGE,
     }
     client = TrophyClient(FakeSession(responses={title_stats_url(SELF_PATH_ID): body}))
 

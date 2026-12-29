@@ -50,7 +50,7 @@ package-mode = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "db"]
 asyncio_mode = "auto"
 # The suite has no hot spot -- the slowest test is ~1.5 s and the slowest 25 together are under a fifth of
 # the run -- so the cost is diffuse per-test overhead and parallelism is the only lever on it. `loadgroup`
@@ -160,7 +160,6 @@ module = [
     "test_telemetry",
     "test_title_normalization",
     "test_token_validation",
-    "test_values",
 ]
 disallow_untyped_defs = false
 disallow_incomplete_defs = false

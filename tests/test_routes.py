@@ -1,15 +1,3 @@
-"""Tests for the FastAPI app: create_app wiring, bearer-token auth, ``/me`` (incl. re-verify), and psn
-link/unlink routes. Every collaborator (repository, crypto, agent_factory, token_validator) is a
-hand-written fake -- no ``unittest.mock``, matching the persistence-layer test style.
-
-Curator is a pure JWT Bearer resource server: there is no session, no cookie, no login/callback route.
-Every request presents an ``Authorization: Bearer <token>`` header; ``FakeTokenValidator`` maps known
-token strings to canned :class:`~curator.token_validation.TokenClaims`, and raises
-:class:`~curator.token_validation.TokenError` for anything else -- standing in for
-:class:`~curator.token_validation.JwtValidator` the same way the persistence-layer fakes stand in for
-psycopg.
-"""
-
 from __future__ import annotations
 
 import dataclasses
@@ -24,7 +12,14 @@ from fastapi.testclient import TestClient
 
 from audit_fakes import RecordingAuditRepository
 from curator import me_routes, psn_routes
-from curator.app import CURATOR_LOGGER_NAME, HEALTH_PATH, HEALTHY_BODY, INTERNAL_SERVER_ERROR_BODY, create_app
+from curator.app import (
+    HEALTH_PATH,
+    HEALTHY_BODY,
+    INTERNAL_SERVER_ERROR_BODY,
+    NO_PSN_LINK_MESSAGE,
+    UNHANDLED_EXCEPTION_MESSAGE,
+    create_app,
+)
 from curator.audit.repository import (
     ACTION_ACCOUNT_DELETED,
     ACTION_LINK_REQUESTED,
@@ -38,18 +33,19 @@ from curator.http_headers import AUTHORIZATION_HEADER, BEARER_SCHEME, WWW_AUTHEN
 from curator.link_service import (
     LINK_ERROR_AUTH_FAILED,
     LINK_ERROR_INVALID_NPSSO,
+    LINK_ERROR_MESSAGES,
     LINK_ERROR_MISMATCH,
     LINK_ERROR_UNVERIFIED,
 )
+from curator.logger_name import CURATOR_LOGGER_NAME
 from curator.me_routes import AccountActionsResponse, MeResponse
+from curator.openapi_responses import error_detail
 from curator.persistence.crypto import TokenCrypto
 from curator.persistence.repository import LinkRecord
 from curator.psn.errors import PsnAuthError
-from curator.psn_routes import LINK_ERROR_MESSAGES, LinkErrorDetail, LinkRequest, LinkResponse
+from curator.psn_routes import LinkErrorDetail, LinkRequest, LinkResponse
 from curator.settings import Settings
-from curator.token_response import ACCESS_TOKEN_KEY, REFRESH_TOKEN_KEY
-from curator.token_validation import TokenClaims, TokenError
-from test_values import (
+from curator.testing.generated import (
     lowercase_token,
     new_account_id,
     new_database_url,
@@ -64,6 +60,10 @@ from test_values import (
     new_short_interval,
     new_utc_instant,
 )
+from curator.token_response import ACCESS_TOKEN_KEY, REFRESH_TOKEN_KEY
+from curator.token_validation import TokenClaims, TokenError
+
+NO_ROWS_AFFECTED = 0
 
 SUB = new_identity_sub()
 EMAIL = new_email_address()
@@ -88,8 +88,6 @@ def _token_response_blob(crypto: TokenCrypto) -> bytes:
 
 
 class FakeRepository:
-    """Stands in for Repository: in-memory dict of sub -> LinkRecord, with call recording."""
-
     def __init__(self) -> None:
         self.links: dict[str, LinkRecord] = {}
         self.users: set[str] = set()
@@ -214,10 +212,8 @@ class FakeRepository:
 
 
 class FakeAuditRepository(RecordingAuditRepository):
-    """Stands in for AccountActionLogRepository: every row with its outcome, in memory."""
-
     async def purge_older_than(self, cutoff) -> int:
-        return 0
+        return NO_ROWS_AFFECTED
 
 
 def _seed_link(
@@ -233,7 +229,6 @@ def _seed_link(
     allow_friend_writes: bool = False,
     allow_chat_writes: bool = False,
 ) -> None:
-    """Seed a pre-existing PSN link, as if a previous /psn/link call (or DbTokenStore.save) had run."""
     repo.links[sub] = LinkRecord(
         psn_account_id=account_id,
         token_response_enc=_token_response_blob(crypto),
@@ -252,10 +247,6 @@ def _seed_link(
 
 
 class FakeAgent:
-    """A fake PSN agent. ``whoami()`` mimics production's side effect of persisting tokens through the
-    injected token store (here: writing straight into the fake repository) so route tests exercise the
-    same "expirations become visible after linking" behavior a real DbTokenStore-backed agent would."""
-
     def __init__(self, sub, repository, token_crypto, *, email_info, account_id, raise_kind):
         self._sub = sub
         self._repository = repository
@@ -282,8 +273,6 @@ class FakeAgent:
 
 
 class FakeAgentFactory:
-    """Records every call and hands out configurable FakeAgents."""
-
     def __init__(self, repository, token_crypto):
         self.repository = repository
         self.token_crypto = token_crypto
@@ -305,28 +294,15 @@ class FakeAgentFactory:
 
 
 class FakeLibraryRepository:
-    """Stands in for the real ``LibraryRepository`` on ``app.state``.
-
-    Only ``clear_trophy_progress`` is needed, and only its call log is asserted -- what the SQL does is
-    :mod:`test_library_repository`'s job. Hand-written rather than auto-mocked so renaming the method fails
-    loudly here instead of silently recording a call that no longer happens.
-    """
-
     def __init__(self):
         self.clear_trophy_progress_calls: list[str] = []
 
     async def clear_trophy_progress(self, identity_sub: str) -> int:
         self.clear_trophy_progress_calls.append(identity_sub)
-        return 0
+        return NO_ROWS_AFFECTED
 
 
 class FakeRefreshSchedulesRepository:
-    """Stands in for the real ``RefreshSchedulesRepository`` on ``app.state``.
-
-    Only ``delete`` is needed here, and only its call log is asserted -- ``DELETE /psn/link`` is the one
-    route in this module that touches a schedule.
-    """
-
     def __init__(self):
         self.delete_calls: list[str] = []
 
@@ -335,9 +311,6 @@ class FakeRefreshSchedulesRepository:
 
 
 class FakeTokenValidator:
-    """Stands in for JwtValidator: maps known token strings to canned TokenClaims; anything else raises
-    TokenError, exactly like a real signature/issuer/expiry failure would."""
-
     def __init__(self):
         self.tokens: dict[str, TokenClaims] = {}
 
@@ -428,11 +401,6 @@ def test_health_returns_plain_text_healthy():
 
 
 def test_unhandled_exception_returns_500_and_is_logged(caplog):
-    """An unhandled exception in a route must still return Starlette's default plain-text 500 (no
-    behavior change for callers) but must ALSO be logged through the ``curator`` logger -- this is what
-    lets it reach the Elasticsearch handler attached to the root logger, unlike uvicorn's own
-    ``uvicorn.error`` logging of the same exception (blocked from reaching root by ``uvicorn``'s
-    ``propagate=False``)."""
     settings = _make_settings()
     repository = FakeRepository()
     app = create_app(
@@ -443,25 +411,23 @@ def test_unhandled_exception_returns_500_and_is_logged(caplog):
         token_validator=FakeTokenValidator(),
     )
 
-    @app.get("/boom")
-    def _boom():
+    failing_path = f"/{lowercase_token()}"
+
+    @app.get(failing_path)
+    def _fail():
         raise RuntimeError(new_opaque_token())
 
     client = TestClient(app, raise_server_exceptions=False)
 
     with caplog.at_level(logging.ERROR, logger=CURATOR_LOGGER_NAME):
-        response = client.get("/boom")
+        response = client.get(failing_path)
 
     assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
     assert response.text == INTERNAL_SERVER_ERROR_BODY
-    assert any("Unhandled exception" in record.getMessage() for record in caplog.records)
-    assert any(record.exc_info is not None for record in caplog.records)
+    assert any(record.msg == UNHANDLED_EXCEPTION_MESSAGE and record.exc_info is not None for record in caplog.records)
 
 
 def test_create_app_with_no_redis_settings_disables_caching_and_rate_limiting():
-    """Redis unset (the current default in every environment) must not prevent the app from starting --
-    matching the "optional leg" philosophy every other collaborator (RAWG, OpenCritic, Service Bus,
-    telemetry) already follows."""
     client, *_ = _build()
 
     assert client.app.state.redis_client is None
@@ -488,9 +454,6 @@ def test_create_app_with_neither_service_bus_setting_disables_queue_publisher():
 
 
 def test_create_app_with_service_bus_namespace_wires_queue_publisher():
-    """Production sets only ``ServiceBusNamespace`` -- the fleet's shared namespace has ``DisableLocalAuth``
-    enabled, so this is the only path that actually works there (managed identity via
-    ``DefaultAzureCredential``, no connection string)."""
     settings = dataclasses.replace(_make_settings(), service_bus_namespace=new_service_bus_namespace())
     client = _build_with_settings(settings)
 
@@ -498,8 +461,6 @@ def test_create_app_with_service_bus_namespace_wires_queue_publisher():
 
 
 def test_create_app_with_service_bus_connection_string_wires_queue_publisher():
-    """The connection-string fallback (local dev / an environment without a real managed identity) must
-    still wire the publisher, matching the pre-managed-identity behavior."""
     settings = dataclasses.replace(_make_settings(), service_bus_connection_string=new_service_bus_connection_string())
     client = _build_with_settings(settings)
 
@@ -507,16 +468,14 @@ def test_create_app_with_service_bus_connection_string_wires_queue_publisher():
 
 
 def test_create_app_prefers_service_bus_namespace_over_connection_string_when_both_set(monkeypatch):
-    """If a stray ``ServiceBusConnectionString`` setting is ever left behind alongside the new
-    ``ServiceBusNamespace`` one, the managed-identity path must win -- the fleet's shared namespace rejects
-    connection-string auth outright (``DisableLocalAuth``), so silently preferring the connection string
-    here would just 401 at first queue use instead of working."""
     from azure.servicebus.aio import ServiceBusClient
 
     def _fail_from_connection_string(*_args, **_kwargs):
-        raise AssertionError("connection-string path must not be used when a namespace is set")
+        raise AssertionError
 
-    monkeypatch.setattr(ServiceBusClient, "from_connection_string", _fail_from_connection_string)
+    monkeypatch.setattr(
+        ServiceBusClient, ServiceBusClient.from_connection_string.__name__, _fail_from_connection_string
+    )
 
     settings = dataclasses.replace(
         _make_settings(),
@@ -530,14 +489,15 @@ def test_create_app_prefers_service_bus_namespace_over_connection_string_when_bo
 
 async def test_trophy_client_factory_raises_for_unlinked_user():
     client, *_ = _build()
+    unlinked_sub = new_identity_sub()
 
-    with pytest.raises(RuntimeError, match="No PSN link"):
-        await client.app.state.trophy_client_factory(new_identity_sub())
+    with pytest.raises(RuntimeError) as refused:
+        await client.app.state.trophy_client_factory(unlinked_sub)
+
+    assert str(refused.value) == NO_PSN_LINK_MESSAGE.format(sub=unlinked_sub)
 
 
 async def test_create_app_wires_injected_redis_client_into_rate_limiter_and_trophy_cache():
-    """A caller-supplied ``redis_client`` (the DI seam every other collaborator gets) must flow into both
-    the rate limiter used by every PSN session and the trophy-client factory's caching wrapper."""
     from curator.psn.trophy_cache import CachedTrophyClient
     from test_redis_client import FakeRawRedis
 
@@ -589,10 +549,6 @@ def test_me_without_curator_scope_is_403():
 
 
 def test_authenticated_request_upserts_caller_and_touches_login():
-    """require_bearer must upsert the caller's app_users row on every authenticated request -- psn_links
-    (and every other account-scoped table) has a REFERENCES app_users(identity_sub) foreign key, so any
-    downstream write for a sub that was never upserted would fail at the database.
-    """
     client, repo, *_ = _build_with_valid_token()
     response = client.get(_path(client, me_routes.me), headers=_bearer(TOKEN))
     assert response.status_code == HTTPStatus.OK
@@ -612,7 +568,7 @@ def test_me_without_email_claim_is_403():
     client, *_ = _build_with_valid_token(email=None)
     response = client.get(_path(client, me_routes.me), headers=_bearer(TOKEN))
     assert response.status_code == HTTPStatus.FORBIDDEN
-    assert response.json()["detail"] == EMAIL_CLAIM_REQUIRED_DETAIL
+    assert error_detail(response.json()) == EMAIL_CLAIM_REQUIRED_DETAIL
 
 
 def test_me_reports_unlinked():
@@ -744,7 +700,7 @@ def test_psn_link_without_email_claim_is_403():
     client, *_ = _build_with_valid_token(email=None)
     response = client.post(_path(client, psn_routes.psn_link), json=_link_body(new_npsso()), headers=_bearer(TOKEN))
     assert response.status_code == HTTPStatus.FORBIDDEN
-    assert response.json()["detail"] == EMAIL_CLAIM_REQUIRED_DETAIL
+    assert error_detail(response.json()) == EMAIL_CLAIM_REQUIRED_DETAIL
 
 
 def test_psn_link_happy_path_then_me_shows_linked_with_expirations():
@@ -776,7 +732,7 @@ def test_psn_link_mismatch_returns_409():
     response = client.post(_path(client, psn_routes.psn_link), json=_link_body(new_npsso()), headers=_bearer(TOKEN))
 
     assert response.status_code == HTTPStatus.CONFLICT
-    assert response.json()["detail"] == _link_error_detail(LINK_ERROR_MISMATCH)
+    assert error_detail(response.json()) == _link_error_detail(LINK_ERROR_MISMATCH)
 
 
 def test_psn_link_unverified_returns_409():
@@ -786,7 +742,7 @@ def test_psn_link_unverified_returns_409():
     response = client.post(_path(client, psn_routes.psn_link), json=_link_body(new_npsso()), headers=_bearer(TOKEN))
 
     assert response.status_code == HTTPStatus.CONFLICT
-    assert response.json()["detail"] == _link_error_detail(LINK_ERROR_UNVERIFIED)
+    assert error_detail(response.json()) == _link_error_detail(LINK_ERROR_UNVERIFIED)
 
 
 def test_psn_link_invalid_npsso_returns_400():
@@ -797,7 +753,7 @@ def test_psn_link_invalid_npsso_returns_400():
     )
 
     assert response.status_code == HTTPStatus.BAD_REQUEST
-    assert LinkErrorDetail.model_validate(response.json()["detail"]).error == LINK_ERROR_INVALID_NPSSO
+    assert LinkErrorDetail.model_validate(error_detail(response.json())).error == LINK_ERROR_INVALID_NPSSO
     assert agent_factory.calls == []
 
 
@@ -808,7 +764,7 @@ def test_psn_link_auth_failure_returns_401():
     response = client.post(_path(client, psn_routes.psn_link), json=_link_body(new_npsso()), headers=_bearer(TOKEN))
 
     assert response.status_code == HTTPStatus.UNAUTHORIZED
-    assert response.json()["detail"] == _link_error_detail(LINK_ERROR_AUTH_FAILED)
+    assert error_detail(response.json()) == _link_error_detail(LINK_ERROR_AUTH_FAILED)
 
 
 def test_psn_unlink_then_me_shows_unlinked():
@@ -829,11 +785,6 @@ def test_psn_unlink_then_me_shows_unlinked():
 
 
 def test_psn_unlink_clears_stored_trophy_progress():
-    """Unlinking deletes the ``psn_links`` row, and with it ``harvest_trophies`` -- the only preference
-    governing stored trophy percentages. Left behind, they would outlive every control over them and keep
-    being served by ``GET /library``, which no longer does any read-time PSN gating at all. /privacy
-    promises this erasure by name; this is what holds the route to it.
-    """
     repo = FakeRepository()
     crypto = TokenCrypto(TokenCrypto.generate_key())
     agent_factory = FakeAgentFactory(repo, crypto)
@@ -850,9 +801,6 @@ def test_psn_unlink_clears_stored_trophy_progress():
 
 
 def test_psn_unlink_deletes_any_recurring_refresh_schedule():
-    """A schedule is consent to use a stored PSN token unattended; unlinking withdraws exactly that, and a
-    schedule left pointing at a deleted token would keep firing against a credential that cannot work.
-    """
     repo = FakeRepository()
     crypto = TokenCrypto(TokenCrypto.generate_key())
     agent_factory = FakeAgentFactory(repo, crypto)

@@ -1,22 +1,25 @@
 from __future__ import annotations
 
-from typing import Annotated
+from http import HTTPStatus
+from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from curator.collections.repository import CollectionsRepository, MeasuredSize
 from curator.deps import require_bearer
-from curator.openapi_responses import BAD_REQUEST_RESPONSE, BEARER_ERROR_RESPONSES
+from curator.openapi_responses import BAD_REQUEST_RESPONSES, BEARER_ERROR_RESPONSES
 from curator.psn.title_platform import ConsolePlatform, console_platform, platform_vocabulary_message
 from curator.token_validation import TokenClaims
 
-router = APIRouter(prefix="/games/{game_id}/measured-sizes", tags=["measured-sizes"])
+MEASURED_SIZES_TAG: Final = "measured-sizes"
+GAME_MEASURED_SIZES_PATH: Final = "/games/{game_id}/measured-sizes"
+GAME_MEASURED_SIZES_PLATFORM_PATH: Final = GAME_MEASURED_SIZES_PATH + "/{platform}"
+
+router = APIRouter(tags=[MEASURED_SIZES_TAG])
 
 
 class MeasuredSizeResponse(BaseModel):
-    """One ``game_measured_sizes`` row."""
-
     game_id: str
     platform: str
     size_gb: float
@@ -25,8 +28,6 @@ class MeasuredSizeResponse(BaseModel):
 
 
 class SetMeasuredSizeRequest(BaseModel):
-    """The ``PUT /games/{game_id}/measured-sizes/{platform}`` request body."""
-
     size_gb: float
 
 
@@ -34,7 +35,7 @@ def _console_platform(value: str) -> ConsolePlatform:
     try:
         return console_platform(value)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=platform_vocabulary_message()) from exc
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=platform_vocabulary_message()) from exc
 
 
 def _to_response(measured_size: MeasuredSize) -> MeasuredSizeResponse:
@@ -47,7 +48,7 @@ def _to_response(measured_size: MeasuredSize) -> MeasuredSizeResponse:
     )
 
 
-@router.get("", responses={**BEARER_ERROR_RESPONSES})
+@router.get(GAME_MEASURED_SIZES_PATH, responses=BEARER_ERROR_RESPONSES)
 async def list_measured_sizes(
     request: Request, game_id: str, _claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> list[MeasuredSizeResponse]:
@@ -57,7 +58,7 @@ async def list_measured_sizes(
     return [_to_response(size) for size in sizes]
 
 
-@router.put("/{platform}", responses={**BEARER_ERROR_RESPONSES, 400: BAD_REQUEST_RESPONSE})
+@router.put(GAME_MEASURED_SIZES_PLATFORM_PATH, responses=BAD_REQUEST_RESPONSES)
 async def set_measured_size(
     request: Request,
     game_id: str,

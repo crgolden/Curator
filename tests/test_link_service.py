@@ -1,5 +1,3 @@
-"""Tests for link_service: hand-written fake Repository + fake PSN agent, real TokenCrypto."""
-
 from __future__ import annotations
 
 import json
@@ -22,8 +20,8 @@ from curator.link_service import (
 from curator.persistence.crypto import TokenCrypto
 from curator.persistence.repository import LinkRecord
 from curator.psn.errors import PsnAuthError
-from curator.token_response import ACCESS_TOKEN_KEY, REFRESH_TOKEN_KEY
-from test_values import (
+from curator.psn.npsso import NPSSO_KEY
+from curator.testing.generated import (
     lowercase_token,
     new_account_id,
     new_blank,
@@ -33,11 +31,10 @@ from test_values import (
     new_opaque_token,
     new_utc_instant,
 )
+from curator.token_response import ACCESS_TOKEN_KEY, REFRESH_TOKEN_KEY
 
 
 class FakeRepository:
-    """Stands in for Repository: in-memory dict of sub -> LinkRecord, with call recording."""
-
     def __init__(self) -> None:
         self.links: dict[str, LinkRecord] = {}
         self.upsert_link_calls: list[tuple] = []
@@ -104,8 +101,6 @@ class FakeAccount:
 
 
 class FakeAgent:
-    """A fake PSN agent: whoami()/account_email_verified() return canned values; records the npsso used."""
-
     def __init__(self, sub, npsso=None, *, account=None, email_info=None, raise_on=None):
         self.sub = sub
         self.npsso = npsso
@@ -129,7 +124,6 @@ def _make_crypto() -> TokenCrypto:
 
 
 async def _seed_link(repo: FakeRepository, crypto: TokenCrypto, sub: str) -> None:
-    """Simulate a token store having already persisted tokens during whoami() (as DbTokenStore does)."""
     token_response = json.dumps({ACCESS_TOKEN_KEY: new_opaque_token(), REFRESH_TOKEN_KEY: new_opaque_token()})
     encrypted = crypto.encrypt(token_response.encode())
     await repo.upsert_link(
@@ -289,12 +283,6 @@ async def test_link_psn_auth_error_clears_and_raises_auth_failed():
 
 
 async def test_link_verified_match_with_no_refresh_token_still_links():
-    """A normal exchange always requests access_type=offline and gets a refresh_token, but PSN could still
-    theoretically omit one (rate limiting, an account-level restriction, ...). whoami()'s bootstrap persists
-    that access-token-only session anyway (DbTokenStore.save() only requires access_token), so a verified email
-    match must still complete the link -- it's usable until access_token_expires_at, after which
-    reverify_link() will clear it and prompt for a fresh npsso.
-    """
     repo = FakeRepository()
     crypto = _make_crypto()
     sub = new_identity_sub()
@@ -336,7 +324,7 @@ async def test_link_invalid_npsso_rejected_before_any_agent_call():
 
     async def agent_factory(sub_arg, npsso=None):
         calls.append(sub_arg)
-        raise AssertionError("agent_factory must not be called for an invalid npsso")
+        raise AssertionError
 
     sub, malformed_npsso, email = new_identity_sub(), "{" + lowercase_token(), new_email_address()
 
@@ -355,7 +343,7 @@ async def test_link_accepts_npsso_json_blob():
     sub = new_identity_sub()
     email = new_email_address()
     account_id = new_account_id()
-    npsso_blob = json.dumps({"npsso": new_npsso()})
+    npsso_blob = json.dumps({NPSSO_KEY: new_npsso()})
     await _seed_link(repo, crypto, sub)
 
     async def agent_factory(sub_arg, npsso=None):

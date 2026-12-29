@@ -1,27 +1,21 @@
-"""Tests for POST/GET/PATCH/DELETE /storage-devices, attach/detach, and PUT/GET
-/storage-devices/{device_id}/installs, using create_app() with a fake CollectionsRepository.
-"""
-
 from __future__ import annotations
 
 from dataclasses import replace
+from http import HTTPStatus
 
 from fastapi.testclient import TestClient
 from pydantic import TypeAdapter
 
 from curator import storage_devices_routes
 from curator.app import create_app
-from curator.collections.repository import (
-    STORAGE_KIND_M2,
-    STORAGE_KIND_USB,
-    StorageDevice,
-    StorageDeviceKind,
-    UserConsole,
-)
+from curator.collections.repository import StorageDevice, StorageDeviceKind, UserConsole
+from curator.collections_routes import unknown_console_detail
+from curator.openapi_responses import error_detail
 from curator.persistence.crypto import TokenCrypto
-from curator.psn.title_platform import PS5
+from curator.psn.title_platform import ConsolePlatform
 from curator.storage_devices_routes import (
     INVALID_STORAGE_DEVICE_KIND_DETAIL,
+    NO_BUFFER_GB,
     STORAGE_DEVICE_NOT_FOUND_DETAIL,
     StorageDeviceInstallRequest,
     StorageDeviceInstallResponse,
@@ -29,18 +23,18 @@ from curator.storage_devices_routes import (
     StorageDeviceRequest,
     StorageDeviceResponse,
     StorageDeviceUpdateRequest,
-    unknown_console_detail,
 )
-from test_routes import FakeAgentFactory, FakeRepository, FakeTokenValidator, _bearer, _claims, _make_settings, _path
-from test_values import (
+from curator.testing.generated import (
     lowercase_token,
     new_console_id,
     new_game_id,
     new_identity_sub,
     new_opaque_token,
     new_size_gb,
+    new_small_count,
     new_storage_device_id,
 )
+from test_routes import FakeAgentFactory, FakeRepository, FakeTokenValidator, _bearer, _claims, _make_settings, _path
 
 SUB_A = new_identity_sub()
 SUB_B = new_identity_sub()
@@ -50,10 +44,6 @@ _DEVICES = TypeAdapter(list[StorageDeviceResponse])
 
 
 class FakeCollectionsRepository:
-    """Same ownership-tracked-separately shape as ``test_consoles_routes.FakeCollectionsRepository`` --
-    ``StorageDevice`` does carry a real ``identity_sub`` field (unlike ``UserConsole``), but keeping the
-    same pattern here avoids two different conventions across sibling test files."""
-
     def __init__(self, consoles=None, console_owners=None, devices=None):
         self._consoles: dict[str, UserConsole] = {c.console_id: c for c in (consoles or [])}
         self._console_owners: dict[str, str] = dict(console_owners or {})
@@ -66,7 +56,9 @@ class FakeCollectionsRepository:
             return None
         return self._consoles.get(console_id)
 
-    async def create_storage_device(self, identity_sub, *, name, kind, capacity_gb, buffer_gb=0.0, console_id=None):
+    async def create_storage_device(
+        self, identity_sub, *, name, kind, capacity_gb, buffer_gb=NO_BUFFER_GB, console_id=None
+    ):
         device = StorageDevice(
             device_id=new_storage_device_id(),
             identity_sub=identity_sub,
@@ -139,16 +131,16 @@ def _console() -> UserConsole:
     return UserConsole(
         console_id=new_console_id(),
         name=lowercase_token(),
-        platform=PS5,
+        platform=ConsolePlatform.PS5,
         raw_capacity_gb=new_size_gb(),
-        update_buffer_gb=0.0,
+        update_buffer_gb=new_size_gb(),
         routing_genres=(),
-        fill_order=0,
+        fill_order=new_small_count(),
     )
 
 
 def _device(
-    identity_sub: str, *, kind: StorageDeviceKind = STORAGE_KIND_USB, console_id: str | None = None
+    identity_sub: str, *, kind: StorageDeviceKind = StorageDeviceKind.USB, console_id: str | None = None
 ) -> StorageDevice:
     return StorageDevice(
         device_id=new_storage_device_id(),
@@ -157,7 +149,7 @@ def _device(
         name=lowercase_token(),
         kind=kind,
         capacity_gb=new_size_gb(),
-        buffer_gb=0.0,
+        buffer_gb=new_size_gb(),
     )
 
 
@@ -198,11 +190,13 @@ def _install_body(installed: bool) -> dict[str, object]:
 
 def test_requires_bearer_token():
     client, _validator = _build()
-    body = StorageDeviceRequest(name=lowercase_token(), kind=STORAGE_KIND_USB, capacity_gb=new_size_gb()).model_dump()
+    body = StorageDeviceRequest(
+        name=lowercase_token(), kind=StorageDeviceKind.USB, capacity_gb=new_size_gb()
+    ).model_dump()
 
     response = client.post(_path(client, storage_devices_routes.create_storage_device), json=body)
 
-    assert response.status_code == 401
+    assert response.status_code == HTTPStatus.UNAUTHORIZED
 
 
 def test_creates_an_unattached_device():
@@ -213,19 +207,19 @@ def test_creates_an_unattached_device():
 
     response = client.post(
         _path(client, storage_devices_routes.create_storage_device),
-        json=StorageDeviceRequest(name=name, kind=STORAGE_KIND_USB, capacity_gb=capacity_gb).model_dump(),
+        json=StorageDeviceRequest(name=name, kind=StorageDeviceKind.USB, capacity_gb=capacity_gb).model_dump(),
         headers=_bearer(TOKEN_A),
     )
 
-    assert response.status_code == 201
+    assert response.status_code == HTTPStatus.CREATED
     body = StorageDeviceResponse.model_validate(response.json())
     assert body == StorageDeviceResponse(
         device_id=body.device_id,
         console_id=None,
         name=name,
-        kind=STORAGE_KIND_USB,
+        kind=StorageDeviceKind.USB,
         capacity_gb=capacity_gb,
-        buffer_gb=0.0,
+        buffer_gb=NO_BUFFER_GB,
         effective_capacity_gb=capacity_gb,
     )
 
@@ -240,8 +234,8 @@ def test_create_device_rejects_unknown_kind():
         _path(client, storage_devices_routes.create_storage_device), json=body, headers=_bearer(TOKEN_A)
     )
 
-    assert response.status_code == 400
-    assert response.json()["detail"] == INVALID_STORAGE_DEVICE_KIND_DETAIL
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert error_detail(response.json()) == INVALID_STORAGE_DEVICE_KIND_DETAIL
 
 
 def test_create_device_rejects_a_console_that_isnt_the_callers():
@@ -253,13 +247,13 @@ def test_create_device_rejects_a_console_that_isnt_the_callers():
     response = client.post(
         _path(client, storage_devices_routes.create_storage_device),
         json=StorageDeviceRequest(
-            name=lowercase_token(), kind=STORAGE_KIND_USB, capacity_gb=new_size_gb(), console_id=console.console_id
+            name=lowercase_token(), kind=StorageDeviceKind.USB, capacity_gb=new_size_gb(), console_id=console.console_id
         ).model_dump(),
         headers=_bearer(TOKEN_A),
     )
 
-    assert response.status_code == 400
-    assert response.json()["detail"] == unknown_console_detail(console.console_id)
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert error_detail(response.json()) == unknown_console_detail(console.console_id)
 
 
 def test_lists_only_the_callers_own_devices():
@@ -270,7 +264,7 @@ def test_lists_only_the_callers_own_devices():
 
     response = client.get(_path(client, storage_devices_routes.list_storage_devices), headers=_bearer(TOKEN_A))
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     assert _DEVICES.validate_python(response.json()) == [_response(own_device)]
 
 
@@ -284,8 +278,8 @@ def test_get_device_404s_for_another_users_device():
         _device_path(client, storage_devices_routes.get_storage_device, device), headers=_bearer(TOKEN_A)
     )
 
-    assert response.status_code == 404
-    assert response.json()["detail"] == STORAGE_DEVICE_NOT_FOUND_DETAIL
+    assert response.status_code == HTTPStatus.NOT_FOUND
+    assert error_detail(response.json()) == STORAGE_DEVICE_NOT_FOUND_DETAIL
 
 
 def test_patches_a_device():
@@ -301,7 +295,7 @@ def test_patches_a_device():
         headers=_bearer(TOKEN_A),
     )
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     assert StorageDeviceResponse.model_validate(response.json()) == _response(replace(device, name=new_name))
 
 
@@ -315,7 +309,7 @@ def test_deletes_a_device():
         _device_path(client, storage_devices_routes.delete_storage_device, device), headers=_bearer(TOKEN_A)
     )
 
-    assert response.status_code == 204
+    assert response.status_code == HTTPStatus.NO_CONTENT
     assert device.device_id not in repo._devices
 
 
@@ -331,7 +325,7 @@ def test_attaches_a_device_to_the_callers_own_console():
         headers=_bearer(TOKEN_A),
     )
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     assert StorageDeviceResponse.model_validate(response.json()) == _response(
         replace(device, console_id=console.console_id)
     )
@@ -349,8 +343,8 @@ def test_attach_rejects_a_console_that_isnt_the_callers():
         headers=_bearer(TOKEN_A),
     )
 
-    assert response.status_code == 400
-    assert response.json()["detail"] == unknown_console_detail(console.console_id)
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert error_detail(response.json()) == unknown_console_detail(console.console_id)
 
 
 def test_detaches_a_device():
@@ -363,12 +357,12 @@ def test_detaches_a_device():
         _device_path(client, storage_devices_routes.detach_storage_device, device), headers=_bearer(TOKEN_A)
     )
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     assert StorageDeviceResponse.model_validate(response.json()) == _response(replace(device, console_id=None))
 
 
 def test_sets_install_state_on_an_m2_device_for_a_ps5_game():
-    device = _device(SUB_A, kind=STORAGE_KIND_M2)
+    device = _device(SUB_A, kind=StorageDeviceKind.M2)
     game_id = new_game_id()
     repo = FakeCollectionsRepository(devices=[device])
     client, validator = _build(repo)
@@ -380,7 +374,7 @@ def test_sets_install_state_on_an_m2_device_for_a_ps5_game():
         headers=_bearer(TOKEN_A),
     )
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     assert StorageDeviceInstallResponse.model_validate(response.json()) == StorageDeviceInstallResponse(
         device_id=device.device_id, game_id=game_id, installed=True
     )
@@ -388,7 +382,7 @@ def test_sets_install_state_on_an_m2_device_for_a_ps5_game():
 
 
 def test_allows_installing_a_ps5_game_on_usb_storage():
-    device = _device(SUB_A, kind=STORAGE_KIND_USB)
+    device = _device(SUB_A, kind=StorageDeviceKind.USB)
     game_id = new_game_id()
     repo = FakeCollectionsRepository(devices=[device])
     client, validator = _build(repo)
@@ -400,12 +394,12 @@ def test_allows_installing_a_ps5_game_on_usb_storage():
         headers=_bearer(TOKEN_A),
     )
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     assert repo.set_install_calls == [(device.device_id, game_id, True)]
 
 
 def test_allows_installing_a_ps4_game_on_usb_storage():
-    device = _device(SUB_A, kind=STORAGE_KIND_USB)
+    device = _device(SUB_A, kind=StorageDeviceKind.USB)
     game_id = new_game_id()
     repo = FakeCollectionsRepository(devices=[device])
     client, validator = _build(repo)
@@ -417,12 +411,12 @@ def test_allows_installing_a_ps4_game_on_usb_storage():
         headers=_bearer(TOKEN_A),
     )
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     assert repo.set_install_calls == [(device.device_id, game_id, True)]
 
 
 def test_allows_uninstalling_a_game_from_usb_storage():
-    device = _device(SUB_A, kind=STORAGE_KIND_USB)
+    device = _device(SUB_A, kind=StorageDeviceKind.USB)
     game_id = new_game_id()
     repo = FakeCollectionsRepository(devices=[device])
     client, validator = _build(repo)
@@ -434,7 +428,7 @@ def test_allows_uninstalling_a_game_from_usb_storage():
         headers=_bearer(TOKEN_A),
     )
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     assert repo.set_install_calls == [(device.device_id, game_id, False)]
 
 
@@ -450,12 +444,12 @@ def test_install_device_404s_for_another_users_device():
         headers=_bearer(TOKEN_A),
     )
 
-    assert response.status_code == 404
-    assert response.json()["detail"] == STORAGE_DEVICE_NOT_FOUND_DETAIL
+    assert response.status_code == HTTPStatus.NOT_FOUND
+    assert error_detail(response.json()) == STORAGE_DEVICE_NOT_FOUND_DETAIL
 
 
 def test_gets_installed_game_ids_for_a_device():
-    device = _device(SUB_A, kind=STORAGE_KIND_M2)
+    device = _device(SUB_A, kind=StorageDeviceKind.M2)
     installed_game_id = new_game_id()
     uninstalled_game_id = new_game_id()
     repo = FakeCollectionsRepository(devices=[device])
@@ -476,7 +470,7 @@ def test_gets_installed_game_ids_for_a_device():
         _device_path(client, storage_devices_routes.get_storage_device_installs, device), headers=_bearer(TOKEN_A)
     )
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     assert StorageDeviceInstallsResponse.model_validate(response.json()) == StorageDeviceInstallsResponse(
         game_ids=[installed_game_id]
     )

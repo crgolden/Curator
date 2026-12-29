@@ -1,10 +1,7 @@
-"""Tests for curator.psn.repository.PinnedAccountRepository, using hand-written fake async psycopg_pool
-objects (no real database, no unittest.mock) -- same pattern as tests/test_repository.py."""
-
 from __future__ import annotations
 
 from curator.psn.repository import GET_PINNED_ACCOUNT_SQL, PIN_ACCOUNT_SQL, PinnedAccountRepository
-from test_values import new_account_id, new_identity_sub
+from curator.testing.generated import new_account_id, new_identity_sub
 
 
 class FakeCursor:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+from http import HTTPStatus
+from typing import Annotated, Any, Final
 
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -13,10 +14,12 @@ from curator.collections.collection_spec import (
     COLLECTION_KINDS,
     FILTER_LIST_KIND,
     CollectionSpec,
+    spec_snapshot,
 )
 from curator.collections.filter_predicate import FilterPredicate, parse_predicate, predicate_to_dict
 from curator.collections.game_candidate import GameCandidate
 from curator.collections.repository import (
+    DEFAULT_PAGE_LIMIT,
     VISIBILITIES,
     VISIBILITY_PRIVATE,
     VISIBILITY_PUBLIC,
@@ -28,49 +31,84 @@ from curator.collections.repository import (
 )
 from curator.deps import require_bearer
 from curator.openapi_responses import (
-    BAD_REQUEST_RESPONSE,
+    BAD_REQUEST_OR_CONFLICT_RESPONSES,
+    BAD_REQUEST_OR_NOT_FOUND_OR_CONFLICT_RESPONSES,
+    BAD_REQUEST_OR_NOT_FOUND_RESPONSES,
+    BAD_REQUEST_RESPONSES,
     BEARER_ERROR_RESPONSES,
-    CONFLICT_RESPONSE,
-    NOT_FOUND_RESPONSE,
+    NOT_FOUND_RESPONSES,
 )
-from curator.query_params import SORT_DIR_PARAM
+from curator.query_params import NO_OFFSET, SEARCH_PARAM, SORT_DIR_PARAM, SortDirection
 from curator.token_validation import TokenClaims
 
-router = APIRouter(prefix="/collections", tags=["collections"])
+COLLECTIONS_TAG: Final = "collections"
+COLLECTIONS_PATH: Final = "/collections"
+PREVIEW_PATH: Final = COLLECTIONS_PATH + "/preview"
+FOLLOWED_PATH: Final = COLLECTIONS_PATH + "/followed"
+DEFINITION_PATH: Final = COLLECTIONS_PATH + "/{definition_id}"
+DEFINITION_ITEMS_PATH: Final = DEFINITION_PATH + "/items"
+DEFINITION_ITEM_PATH: Final = DEFINITION_ITEMS_PATH + "/{game_id}"
+VISIBILITY_PATH: Final = DEFINITION_PATH + "/visibility"
+FOLLOW_PATH: Final = DEFINITION_PATH + "/follow"
+RUNS_PATH: Final = DEFINITION_PATH + "/runs"
 
-INVALID_KIND_DETAIL = f"kind must be '{CAPACITY_FILL_KIND}' or '{FILTER_LIST_KIND}'."
-INVALID_VISIBILITY_DETAIL = (
+router = APIRouter(tags=[COLLECTIONS_TAG])
+
+MAX_PAGE_LIMIT: Final = 100
+DETAIL_PAGE_SIZE: Final = 50
+
+INVALID_KIND_DETAIL: Final = f"kind must be '{CAPACITY_FILL_KIND}' or '{FILTER_LIST_KIND}'."
+INVALID_VISIBILITY_DETAIL: Final = (
     f'visibility must be "{VISIBILITY_PRIVATE}", "{VISIBILITY_UNLISTED}", or "{VISIBILITY_PUBLIC}".'
 )
-DEFINITION_NOT_FOUND_DETAIL = "Collection definition not found."
+DEFINITION_NOT_FOUND_DETAIL: Final = "Collection definition not found."
+UNKNOWN_CONSOLE_DETAIL: Final = "Unknown console_id {console_id!r} for this user."
+UNKNOWN_EXCLUDED_CONSOLES_DETAIL: Final = (
+    "Unknown console_id(s) for this user in exclude_installed_on: {console_ids!r}."
+)
+UNKNOWN_INSTALL_TARGET_DETAIL: Final = "Unknown install_target_console_id {console_id!r} for this user."
+DUPLICATE_NAME_DETAIL: Final = "You already have a collection named {name!r}."
+GAME_IDS_NOT_UUIDS_DETAIL: Final = "game_ids must be UUIDs."
+UNKNOWN_GAME_IDS_DETAIL: Final = "Unknown game_ids: {game_ids}."
+GAME_ID_SEPARATOR: Final = ", "
+NOT_A_MEMBER_DETAIL: Final = "That title is not in this collection."
+OWN_COLLECTION_FOLLOW_DETAIL: Final = "Cannot follow your own collection."
+
+NAME_FIELD: Final = "name"
+DESCRIPTION_FIELD: Final = "description"
+INSTALL_TARGET_FIELD: Final = "install_target_console_id"
 
 
 def unknown_console_detail(console_id: str) -> str:
-    """The 400 body for a ``console_id`` the caller does not own."""
-    return f"Unknown console_id {console_id!r} for this user."
+    return UNKNOWN_CONSOLE_DETAIL.format(console_id=console_id)
 
 
 def unknown_excluded_consoles_detail(console_ids: list[str]) -> str:
-    """The 400 body for ``exclude_installed_on`` entries the caller does not own."""
-    return f"Unknown console_id(s) for this user in exclude_installed_on: {console_ids!r}."
+    return UNKNOWN_EXCLUDED_CONSOLES_DETAIL.format(console_ids=console_ids)
+
+
+def unknown_install_target_detail(console_id: str) -> str:
+    return UNKNOWN_INSTALL_TARGET_DETAIL.format(console_id=console_id)
+
+
+def duplicate_name_detail(name: str) -> str:
+    return DUPLICATE_NAME_DETAIL.format(name=name)
+
+
+def unknown_game_ids_detail(game_ids: list[str]) -> str:
+    return UNKNOWN_GAME_IDS_DETAIL.format(game_ids=GAME_ID_SEPARATOR.join(sorted(set(game_ids))))
 
 
 def _parse_filter_predicate(raw: dict[str, Any] | None) -> FilterPredicate | None:
-    """Parse a request body's ``filter_predicate`` (WP8), or ``None`` if omitted.
-
-    :raises fastapi.HTTPException: 400, if ``raw`` is not a well-formed predicate tree.
-    """
     if raw is None:
         return None
     try:
         return parse_predicate(raw)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=str(exc)) from exc
 
 
 class CollectionSpecRequest(BaseModel):
-    """An inline collection spec, as accepted by ``POST /collections/preview``."""
-
     kind: str
     console_id: str | None = None
     genre_filter: list[str] = []
@@ -84,20 +122,11 @@ class CollectionSpecRequest(BaseModel):
 
 
 class CollectionGameResponse(BaseModel):
-    """One game in a collection-preview result.
-
-    :param size_source: Where ``size_gb`` came from -- ``"measured"`` (a contributed
-        ``game_measured_sizes`` row), ``"estimated"`` (a ``size_estimates`` band) or ``"default"`` (the
-        flat fallback, meaning nothing knows this title's size). ``"default"`` is what a client prompts
-        on: ``PUT /games/{game_id}/measured-sizes/{platform}`` takes the answer, and it feeds the global
-        table every owner's packing then draws on, not a private per-user value.
-    """
-
     game_id: str
     title: str
-    genre: str
+    genre: str | None
     aaa_tier: str | None
-    franchise: str
+    franchise: str | None
     composite_score: float | None
     rank_score: int
     size_gb: float
@@ -106,36 +135,11 @@ class CollectionGameResponse(BaseModel):
 
 
 class IgnoredFilterResponse(BaseModel):
-    """A spec filter the run could not apply.
-
-    :param filter: The spec field, e.g. ``min_percent_completed``.
-    :param reason: Why, e.g. ``no_trophy_data`` when the caller has no stored trophy percentage anywhere.
-    """
-
     filter: str
     reason: str
 
 
 class CollectionPreviewResponse(BaseModel):
-    """The ``POST /collections/preview`` response body.
-
-    ``ignored_filters`` names a filter the run let everything through, and
-    ``excluded_for_missing_trophy_data`` counts the games a completion floor dropped for carrying no
-    percentage of their own; both are the two shapes a blank trophy column can take, and a client that
-    shows a floor as applied when it was not misleads its owner.
-
-    ``included``/``excluded`` are one capped page each; ``included_total``/``excluded_total`` count the
-    whole generated result so a caller can size its pager. Both lists are paged by the *same*
-    ``limit``/``offset``, which is what makes a single pager control meaningful over the pair.
-
-    ``included_game_ids`` carries **every** included id, unpaged, because ``POST /collections`` takes the
-    membership to save as a list of ids and the only place that list exists is this response -- preview
-    persists nothing, so there is no run to re-read. Without it, capping the body would silently truncate
-    what a save stores, turning a display change into data loss. Ids are cheap (a uuid each) and were
-    never the payload problem: the 878-game body that motivated paging was 878 *full game objects* with
-    titles, genres, franchises and scores.
-    """
-
     included: list[CollectionGameResponse]
     excluded: list[CollectionGameResponse]
     included_total: int
@@ -146,13 +150,13 @@ class CollectionPreviewResponse(BaseModel):
     excluded_for_missing_trophy_data: int = 0
 
 
-@router.post("/preview", responses={**BEARER_ERROR_RESPONSES, 400: BAD_REQUEST_RESPONSE})
+@router.post(PREVIEW_PATH, responses=BAD_REQUEST_RESPONSES)
 async def preview_collection(
     request: Request,
     spec: CollectionSpecRequest,
     claims: Annotated[TokenClaims, Depends(require_bearer)],
-    limit: Annotated[int, Query(ge=1, le=100)] = 50,
-    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=MAX_PAGE_LIMIT)] = DEFAULT_PAGE_LIMIT,
+    offset: Annotated[int, Query(ge=NO_OFFSET)] = NO_OFFSET,
 ) -> CollectionPreviewResponse:
     """Generate a collection from an inline spec for the caller's own library, without persisting it.
 
@@ -170,7 +174,7 @@ async def preview_collection(
         is missing or unknown.
     """
     if spec.kind not in COLLECTION_KINDS:
-        raise HTTPException(status_code=400, detail=INVALID_KIND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=INVALID_KIND_DETAIL)
 
     filter_predicate = _parse_filter_predicate(spec.filter_predicate)
     orchestrator: CollectionOrchestrator = request.app.state.collection_orchestrator
@@ -195,7 +199,7 @@ async def preview_collection(
             size_estimates=size_estimates,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=str(exc)) from exc
 
     return CollectionPreviewResponse(
         included=[_to_response(candidate) for candidate in result.included[offset : offset + limit]],
@@ -229,13 +233,6 @@ def _to_response(candidate: GameCandidate) -> CollectionGameResponse:
 
 
 class SaveDefinitionRequest(BaseModel):
-    """The ``POST /collections`` request body: a name, the games to put in it, and its provenance.
-
-    ``game_ids`` is the collection's membership. ``kind`` and the filter fields describe how the caller
-    arrived at that list and default to a plain hand-assembled ``filter_list`` -- a user who picked titles
-    by browsing needs to supply neither.
-    """
-
     name: str
     kind: str = FILTER_LIST_KIND
     description: str | None = None
@@ -253,13 +250,6 @@ class SaveDefinitionRequest(BaseModel):
 
 
 class UpdateDefinitionRequest(BaseModel):
-    """The ``PATCH /collections/{id}`` request body. Omitted fields are left as they are.
-
-    ``install_target_console_id`` is the one field where omitted and ``null`` mean different things --
-    omitting it keeps the current target, sending ``null`` clears it -- so the route reads
-    ``model_fields_set`` rather than the value.
-    """
-
     name: str | None = None
     description: str | None = None
     game_ids: list[str] | None = None
@@ -267,8 +257,6 @@ class UpdateDefinitionRequest(BaseModel):
 
 
 class DefinitionResponse(BaseModel):
-    """One saved collection definition, as returned by ``POST /collections``/``GET /collections``."""
-
     definition_id: str
     name: str
     description: str | None
@@ -289,14 +277,10 @@ class DefinitionResponse(BaseModel):
 
 
 class VisibilityUpdateRequest(BaseModel):
-    """The ``PUT /collections/{id}/visibility`` request body."""
-
     visibility: str
 
 
 class CollectionItemResponse(BaseModel):
-    """One member of a collection, as returned by ``GET /collections/{id}``."""
-
     game_id: str
     rank: int
     title: str
@@ -312,39 +296,15 @@ class CollectionItemResponse(BaseModel):
 
 
 class DefinitionDetailResponse(DefinitionResponse):
-    """One collection *and its contents* -- the ``GET /collections/{id}`` response body."""
-
     items: list[CollectionItemResponse]
 
 
-DETAIL_PAGE_SIZE = 50
-
-
 class CollectionItemsPageResponse(BaseModel):
-    """One page of a collection's membership -- the ``GET /collections/{id}/items`` response body.
-
-    ``total`` counts every item matching the filters, not the page, so a caller can size its pager without
-    walking the whole collection.
-    """
-
     items: list[CollectionItemResponse]
     total: int
 
 
 class CollectionRunResponse(BaseModel):
-    """The ``POST /collections/{definition_id}/runs`` response body: the persisted run plus its results.
-
-    Same capped-page shape as :class:`CollectionPreviewResponse`, including ``included_game_ids``: a run
-    is *adopted* by ``PATCH /collections/{id}`` with the ids to keep, so the same truncation hazard
-    applies -- deriving that list from the rendered page would adopt only the first page of a proposal.
-
-    The run itself persists both complete lists via ``save_run``, so a future
-    ``GET .../runs/{run_id}/items`` could serve later pages from storage -- but no such reader exists
-    today (nothing in the repository reads ``collection_items`` or ``collection_runs`` back), so this
-    response is capped per request like preview's. Building that reader is a separate piece of work, not
-    a prerequisite for bounding the body.
-    """
-
     run_id: str
     included: list[CollectionGameResponse]
     excluded: list[CollectionGameResponse]
@@ -356,9 +316,7 @@ class CollectionRunResponse(BaseModel):
     excluded_for_missing_trophy_data: int = 0
 
 
-@router.post(
-    "", status_code=201, responses={**BEARER_ERROR_RESPONSES, 400: BAD_REQUEST_RESPONSE, 409: CONFLICT_RESPONSE}
-)
+@router.post(COLLECTIONS_PATH, status_code=HTTPStatus.CREATED, responses=BAD_REQUEST_OR_CONFLICT_RESPONSES)
 async def save_definition(
     request: Request, body: SaveDefinitionRequest, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> DefinitionResponse:
@@ -373,7 +331,7 @@ async def save_definition(
         game id is unknown; 409, if the caller already has a collection with this name.
     """
     if body.kind not in COLLECTION_KINDS:
-        raise HTTPException(status_code=400, detail=INVALID_KIND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=INVALID_KIND_DETAIL)
 
     filter_predicate = _parse_filter_predicate(body.filter_predicate)
     collections_repository: CollectionsRepository = request.app.state.collections_repository
@@ -382,14 +340,16 @@ async def save_definition(
         consoles = await collections_repository.list_user_consoles(claims.sub)
         owned_console_ids = {console.console_id for console in consoles}
         if body.console_id is not None and body.console_id not in owned_console_ids:
-            raise HTTPException(status_code=400, detail=unknown_console_detail(body.console_id))
+            raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=unknown_console_detail(body.console_id))
         unknown_exclusions = [cid for cid in body.exclude_installed_on if cid not in owned_console_ids]
         if unknown_exclusions:
-            raise HTTPException(status_code=400, detail=unknown_excluded_consoles_detail(unknown_exclusions))
+            raise HTTPException(
+                status_code=HTTPStatus.BAD_REQUEST, detail=unknown_excluded_consoles_detail(unknown_exclusions)
+            )
         if body.install_target_console_id is not None and body.install_target_console_id not in owned_console_ids:
             raise HTTPException(
-                status_code=400,
-                detail=f"Unknown install_target_console_id {body.install_target_console_id!r} for this user.",
+                status_code=HTTPStatus.BAD_REQUEST,
+                detail=unknown_install_target_detail(body.install_target_console_id),
             )
 
     game_ids = _normalize_game_ids(body.game_ids)
@@ -416,7 +376,7 @@ async def save_definition(
             install_target_console_id=body.install_target_console_id,
         )
     except psycopg.errors.UniqueViolation as exc:
-        raise HTTPException(status_code=409, detail=f"You already have a collection named {body.name!r}.") from exc
+        raise HTTPException(status_code=HTTPStatus.CONFLICT, detail=duplicate_name_detail(body.name)) from exc
 
     saved = await collections_repository.get_definition(claims.sub, definition_id)
     assert saved is not None
@@ -424,38 +384,23 @@ async def save_definition(
 
 
 def _normalize_game_ids(game_ids: list[str]) -> tuple[str, ...]:
-    """Lower-case every id so client casing can't defeat validation or de-duplication.
-
-    Postgres stores and returns UUIDs in canonical lower case. An uppercase-but-valid id would therefore
-    match in SQL, come back lower-cased, and then fail the membership check in
-    :func:`_reject_unknown_games` -- a 400 on a game the caller genuinely owns. Worse, ``"550E..."`` and
-    ``"550e..."`` survive de-duplication as two distinct strings and then collide on
-    ``collection_definition_items``' primary key, which is the exact 500 de-duplication exists to prevent.
-    """
     return tuple(game_id.strip().lower() for game_id in game_ids)
 
 
 async def _reject_unknown_games(collections_repository: CollectionsRepository, game_ids: tuple[str, ...]) -> None:
-    """Verify every id names a real game before it can be stored as a collection member.
-
-    Catches the malformed-UUID case explicitly: without it, ``game_ids: ["not-a-uuid"]`` reaches Postgres
-    and comes back as a 500 rather than the 400 it plainly is.
-
-    :raises fastapi.HTTPException: 400, if an id is not a UUID or names no game in the shared catalog.
-    """
     if not game_ids:
         return
     try:
         known = await collections_repository.existing_game_ids(game_ids)
     except psycopg.errors.InvalidTextRepresentation as exc:
-        raise HTTPException(status_code=400, detail="game_ids must be UUIDs.") from exc
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=GAME_IDS_NOT_UUIDS_DETAIL) from exc
 
     unknown = [game_id for game_id in game_ids if game_id not in known]
     if unknown:
-        raise HTTPException(status_code=400, detail=f"Unknown game_ids: {', '.join(sorted(set(unknown)))}.")
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=unknown_game_ids_detail(unknown))
 
 
-@router.get("", responses={**BEARER_ERROR_RESPONSES})
+@router.get(COLLECTIONS_PATH, responses=BEARER_ERROR_RESPONSES)
 async def list_definitions(
     request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> list[DefinitionResponse]:
@@ -468,7 +413,7 @@ async def list_definitions(
     return [_definition_to_response(definition) for definition in definitions]
 
 
-@router.get("/followed", responses={**BEARER_ERROR_RESPONSES})
+@router.get(FOLLOWED_PATH, responses=BEARER_ERROR_RESPONSES)
 async def list_followed_collections(
     request: Request, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> list[DefinitionResponse]:
@@ -484,7 +429,7 @@ async def list_followed_collections(
     return [_definition_to_response(definition) for definition in definitions]
 
 
-@router.get("/{definition_id}", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.get(DEFINITION_PATH, responses=NOT_FOUND_RESPONSES)
 async def get_definition(
     request: Request, definition_id: str, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> DefinitionDetailResponse:
@@ -498,7 +443,7 @@ async def get_definition(
     collections_repository: CollectionsRepository = request.app.state.collections_repository
     definition = await collections_repository.get_definition(claims.sub, definition_id)
     if definition is None:
-        raise HTTPException(status_code=404, detail=DEFINITION_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=DEFINITION_NOT_FOUND_DETAIL)
 
     items, _ = await collections_repository.list_definition_items_page(definition_id, limit=DETAIL_PAGE_SIZE)
     return DefinitionDetailResponse(
@@ -507,23 +452,23 @@ async def get_definition(
     )
 
 
-@router.get("/{definition_id}/items", responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.get(DEFINITION_ITEMS_PATH, responses=NOT_FOUND_RESPONSES)
 async def get_definition_items(
     request: Request,
     definition_id: str,
     claims: Annotated[TokenClaims, Depends(require_bearer)],
-    q: Annotated[str | None, Query()] = None,
+    search: Annotated[str | None, Query(alias=SEARCH_PARAM)] = None,
     genre: Annotated[str | None, Query()] = None,
-    sort: Annotated[CollectionItemSortField, Query()] = "rank",
-    sort_dir: Annotated[Literal["asc", "desc"], Query(alias=SORT_DIR_PARAM)] = "asc",
-    limit: Annotated[int, Query(ge=1, le=100)] = 50,
-    offset: Annotated[int, Query(ge=0)] = 0,
+    sort: Annotated[CollectionItemSortField, Query()] = CollectionItemSortField.RANK,
+    sort_dir: Annotated[SortDirection, Query(alias=SORT_DIR_PARAM)] = SortDirection.ASC,
+    limit: Annotated[int, Query(ge=1, le=MAX_PAGE_LIMIT)] = DEFAULT_PAGE_LIMIT,
+    offset: Annotated[int, Query(ge=NO_OFFSET)] = NO_OFFSET,
 ) -> CollectionItemsPageResponse:
     """Return one filtered, sorted page of a collection's membership.
 
     Sorting by anything other than ``rank`` reorders a bin-packed set; it does not repack it.
 
-    :param q: Optional case-insensitive title substring filter.
+    :param search: Optional case-insensitive title substring filter.
     :param genre: Optional exact-match resolved-genre filter.
     :param sort: Which column to sort by; unresolved (``None``) values sort last in both directions.
     :param sort_dir: Sort direction.
@@ -534,17 +479,15 @@ async def get_definition_items(
     collections_repository: CollectionsRepository = request.app.state.collections_repository
     definition = await collections_repository.get_definition(claims.sub, definition_id)
     if definition is None:
-        raise HTTPException(status_code=404, detail=DEFINITION_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=DEFINITION_NOT_FOUND_DETAIL)
 
     items, total = await collections_repository.list_definition_items_page(
-        definition_id, search=q, genre=genre, sort=sort, sort_dir=sort_dir, limit=limit, offset=offset
+        definition_id, search=search, genre=genre, sort=sort, sort_dir=sort_dir, limit=limit, offset=offset
     )
     return CollectionItemsPageResponse(items=[_to_item_response(item) for item in items], total=total)
 
 
-@router.delete(
-    "/{definition_id}/items/{game_id}", status_code=204, responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE}
-)
+@router.delete(DEFINITION_ITEM_PATH, status_code=HTTPStatus.NO_CONTENT, responses=NOT_FOUND_RESPONSES)
 async def remove_definition_item(
     request: Request, definition_id: str, game_id: str, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> Response:
@@ -556,17 +499,14 @@ async def remove_definition_item(
     collections_repository: CollectionsRepository = request.app.state.collections_repository
     definition = await collections_repository.get_definition(claims.sub, definition_id)
     if definition is None:
-        raise HTTPException(status_code=404, detail=DEFINITION_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=DEFINITION_NOT_FOUND_DETAIL)
 
     if not await collections_repository.remove_definition_item(definition_id, game_id):
-        raise HTTPException(status_code=404, detail="That title is not in this collection.")
-    return Response(status_code=204)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=NOT_A_MEMBER_DETAIL)
+    return Response(status_code=HTTPStatus.NO_CONTENT)
 
 
-@router.patch(
-    "/{definition_id}",
-    responses={**BEARER_ERROR_RESPONSES, 400: BAD_REQUEST_RESPONSE, 404: NOT_FOUND_RESPONSE, 409: CONFLICT_RESPONSE},
-)
+@router.patch(DEFINITION_PATH, responses=BAD_REQUEST_OR_NOT_FOUND_OR_CONFLICT_RESPONSES)
 async def update_definition(
     request: Request,
     definition_id: str,
@@ -586,23 +526,23 @@ async def update_definition(
     collections_repository: CollectionsRepository = request.app.state.collections_repository
     definition = await collections_repository.get_definition(claims.sub, definition_id)
     if definition is None:
-        raise HTTPException(status_code=404, detail=DEFINITION_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=DEFINITION_NOT_FOUND_DETAIL)
 
     supplied = body.model_fields_set
-    name = body.name if "name" in supplied and body.name is not None else definition.name
-    description = body.description if "description" in supplied else definition.description
+    name = body.name if NAME_FIELD in supplied and body.name is not None else definition.name
+    description = body.description if DESCRIPTION_FIELD in supplied else definition.description
 
     game_ids = None if body.game_ids is None else _normalize_game_ids(body.game_ids)
     if game_ids is not None:
         await _reject_unknown_games(collections_repository, game_ids)
 
-    retarget = "install_target_console_id" in supplied
+    retarget = INSTALL_TARGET_FIELD in supplied
     if retarget and body.install_target_console_id is not None:
         consoles = await collections_repository.list_user_consoles(claims.sub)
         if body.install_target_console_id not in {console.console_id for console in consoles}:
             raise HTTPException(
-                status_code=400,
-                detail=f"Unknown install_target_console_id {body.install_target_console_id!r} for this user.",
+                status_code=HTTPStatus.BAD_REQUEST,
+                detail=unknown_install_target_detail(body.install_target_console_id),
             )
 
     try:
@@ -615,7 +555,7 @@ async def update_definition(
             retarget_install_console=retarget,
         )
     except psycopg.errors.UniqueViolation as exc:
-        raise HTTPException(status_code=409, detail=f"You already have a collection named {name!r}.") from exc
+        raise HTTPException(status_code=HTTPStatus.CONFLICT, detail=duplicate_name_detail(name)) from exc
 
     updated_definition = await collections_repository.get_definition(claims.sub, definition_id)
     assert updated_definition is not None
@@ -625,10 +565,7 @@ async def update_definition(
     )
 
 
-@router.put(
-    "/{definition_id}/visibility",
-    responses={**BEARER_ERROR_RESPONSES, 400: BAD_REQUEST_RESPONSE, 404: NOT_FOUND_RESPONSE},
-)
+@router.put(VISIBILITY_PATH, responses=BAD_REQUEST_OR_NOT_FOUND_RESPONSES)
 async def set_visibility(
     request: Request,
     definition_id: str,
@@ -643,16 +580,16 @@ async def set_visibility(
         ``visibility`` isn't ``"private"``/``"unlisted"``/``"public"``.
     """
     if body.visibility not in VISIBILITIES:
-        raise HTTPException(status_code=400, detail=INVALID_VISIBILITY_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=INVALID_VISIBILITY_DETAIL)
 
     collections_repository: CollectionsRepository = request.app.state.collections_repository
     updated = await collections_repository.set_definition_visibility(claims.sub, definition_id, body.visibility)
     if updated is None:
-        raise HTTPException(status_code=404, detail=DEFINITION_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=DEFINITION_NOT_FOUND_DETAIL)
     return _definition_to_response(updated)
 
 
-@router.delete("/{definition_id}", status_code=204, responses={**BEARER_ERROR_RESPONSES, 404: NOT_FOUND_RESPONSE})
+@router.delete(DEFINITION_PATH, status_code=HTTPStatus.NO_CONTENT, responses=NOT_FOUND_RESPONSES)
 async def delete_definition(
     request: Request, definition_id: str, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> Response:
@@ -663,15 +600,11 @@ async def delete_definition(
     """
     collections_repository: CollectionsRepository = request.app.state.collections_repository
     if not await collections_repository.delete_definition(claims.sub, definition_id):
-        raise HTTPException(status_code=404, detail=DEFINITION_NOT_FOUND_DETAIL)
-    return Response(status_code=204)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=DEFINITION_NOT_FOUND_DETAIL)
+    return Response(status_code=HTTPStatus.NO_CONTENT)
 
 
-@router.post(
-    "/{definition_id}/follow",
-    status_code=204,
-    responses={**BEARER_ERROR_RESPONSES, 400: BAD_REQUEST_RESPONSE, 404: NOT_FOUND_RESPONSE},
-)
+@router.post(FOLLOW_PATH, status_code=HTTPStatus.NO_CONTENT, responses=BAD_REQUEST_OR_NOT_FOUND_RESPONSES)
 async def follow_definition(
     request: Request, definition_id: str, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> Response:
@@ -685,15 +618,15 @@ async def follow_definition(
     collections_repository: CollectionsRepository = request.app.state.collections_repository
     definition = await collections_repository.get_definition_any_owner(definition_id)
     if definition is None or definition.visibility == VISIBILITY_PRIVATE:
-        raise HTTPException(status_code=404, detail=DEFINITION_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=DEFINITION_NOT_FOUND_DETAIL)
     if definition.identity_sub == claims.sub:
-        raise HTTPException(status_code=400, detail="Cannot follow your own collection.")
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=OWN_COLLECTION_FOLLOW_DETAIL)
 
     await collections_repository.follow_collection(claims.sub, definition_id)
-    return Response(status_code=204)
+    return Response(status_code=HTTPStatus.NO_CONTENT)
 
 
-@router.delete("/{definition_id}/follow", status_code=204, responses={**BEARER_ERROR_RESPONSES})
+@router.delete(FOLLOW_PATH, status_code=HTTPStatus.NO_CONTENT, responses=BEARER_ERROR_RESPONSES)
 async def unfollow_definition(
     request: Request, definition_id: str, claims: Annotated[TokenClaims, Depends(require_bearer)]
 ) -> Response:
@@ -701,20 +634,16 @@ async def unfollow_definition(
     since been made private (unfollowing must always be possible, unlike following)."""
     collections_repository: CollectionsRepository = request.app.state.collections_repository
     await collections_repository.unfollow_collection(claims.sub, definition_id)
-    return Response(status_code=204)
+    return Response(status_code=HTTPStatus.NO_CONTENT)
 
 
-@router.post(
-    "/{definition_id}/runs",
-    status_code=201,
-    responses={**BEARER_ERROR_RESPONSES, 400: BAD_REQUEST_RESPONSE, 404: NOT_FOUND_RESPONSE},
-)
+@router.post(RUNS_PATH, status_code=HTTPStatus.CREATED, responses=BAD_REQUEST_OR_NOT_FOUND_RESPONSES)
 async def run_definition(
     request: Request,
     definition_id: str,
     claims: Annotated[TokenClaims, Depends(require_bearer)],
-    limit: Annotated[int, Query(ge=1, le=100)] = 50,
-    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=MAX_PAGE_LIMIT)] = DEFAULT_PAGE_LIMIT,
+    offset: Annotated[int, Query(ge=NO_OFFSET)] = NO_OFFSET,
 ) -> CollectionRunResponse:
     """Generate and persist a run against one of the caller's saved definitions.
 
@@ -729,40 +658,20 @@ async def run_definition(
     collections_repository: CollectionsRepository = request.app.state.collections_repository
     definition = await collections_repository.get_definition(claims.sub, definition_id)
     if definition is None:
-        raise HTTPException(status_code=404, detail=DEFINITION_NOT_FOUND_DETAIL)
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail=DEFINITION_NOT_FOUND_DETAIL)
 
     orchestrator: CollectionOrchestrator = request.app.state.collection_orchestrator
     catalog_repository: CatalogRepository = request.app.state.catalog_repository
     size_estimates = await catalog_repository.get_size_estimates()
+    spec = definition.to_spec()
 
     try:
-        result = await orchestrator.generate(
-            claims.sub,
-            definition.to_spec(),
-            size_estimates=size_estimates,
-        )
+        result = await orchestrator.generate(claims.sub, spec, size_estimates=size_estimates)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=str(exc)) from exc
 
     run_id = await collections_repository.save_run(
-        claims.sub,
-        definition_id,
-        {
-            "kind": definition.kind,
-            "console_id": definition.console_id,
-            "genre_filter": list(definition.genre_filter),
-            "min_score": definition.min_score,
-            "aaa_tier_filter": definition.aaa_tier_filter,
-            "filter_predicate": predicate_to_dict(definition.filter_predicate)
-            if definition.filter_predicate is not None
-            else None,
-            "include_inactive": definition.include_inactive,
-            "min_percent_completed": definition.min_percent_completed,
-            "sort_order": definition.sort_order,
-            "exclude_installed_on": list(definition.exclude_installed_on),
-        },
-        list(result.included),
-        list(result.excluded),
+        claims.sub, definition_id, spec_snapshot(spec), list(result.included), list(result.excluded)
     )
 
     return CollectionRunResponse(

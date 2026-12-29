@@ -52,6 +52,7 @@ page, so those two routes have to answer without a session for the pages to be i
 | `src/curator/jobs/` | Queue publishing, `job_runs` status, the queue-depth monitor and the PS Plus walk scheduler |
 | `src/curator/persistence/`, `audit/` | Settings resolution, the database URL, `TokenCrypto`, the data-access classes, and the account action log |
 | `src/curator/telemetry.py` | OTLP traces and metrics, Elasticsearch logging |
+| `src/curator/caller_trace.py` | the caller's user, client, token and address on each request's trace |
 | `db/migrations/`, `db/run_migrations.py`, `db/reencrypt_tokens.py` | The schema, its runner, and the secrets-at-rest verifier |
 | `tests/` | The offline suite plus the gated `tests/test_schema.py` |
 | `app.py`, `dev_server.py` | The App Service entry point and the local one |
@@ -139,6 +140,9 @@ redelivered after its own settlement failed (e.g. a Service Bus lock lapsing mid
 later checkpoint has already superseded, so the guard settles it without reprocessing instead of restarting
 the whole batch. The consumer also holds a lease on the row and renews it while it works, so a run that has
 stopped being renewed is distinguishable from one still in flight.
+
+A refresh schedule's `monthly` cadence is 30 days, not a calendar month. `DELETE /me/refresh-schedule` needs no
+linked PSN account, unlike the save, so a schedule left behind without a link can still be removed.
 
 ## Collection sharing
 
@@ -524,7 +528,10 @@ required setting stops startup (`src/curator/persistence/config.py`, `src/curato
 `curator.telemetry.configure_telemetry` wires two legs at the end of `create_app`:
 
 - **Traces and metrics** over OTLP gRPC to `AlloyEndpoint`, with `service.name` `crgolden-curator`. FastAPI,
-  psycopg and outbound httpx calls are instrumented; `/health` is excluded.
+  psycopg and outbound httpx calls are instrumented; `/health` is excluded. `curator.caller_trace` names each
+  request's caller: `enduser.id`, `oauth.client.id` and `oauth.token.id` from the validated token, set before the
+  scope check so a refused caller is named too, and `client.address` from the last `X-Forwarded-For` entry, the one
+  App Service adds itself. Earlier entries are whatever the caller sent.
 - **Structured logs** to Elasticsearch at `ElasticsearchNode` with `ElasticsearchUsername`/
   `ElasticsearchPassword`, written with `op_type="create"` into the `logs-app-curator` data stream, so the
   built-in `logs` index template and its lifecycle policy apply. Each document carries a flat `log.level`
@@ -537,3 +544,17 @@ settings are present, and a configured `ElasticsearchNode` still needs both cred
 to configure raises and stops startup.** Once running, a failure to ship a log record is counted and
 written to stderr, never raised. Process-wide state (the providers, the instrumentors, the log handler) is
 registered once per process, so repeated `create_app` calls never stack a second provider.
+
+**Every use of Python's `logging` is on this list, and all of it ships through that one handler.** A log call
+anywhere else is ad-hoc logging, and the code-style catalog reports it (`code-style.psd1` names the same files).
+
+| File | What it logs |
+|---|---|
+| `src/curator/telemetry.py` | nothing of its own: it builds the handler, its filter and the document format |
+| `src/curator/app.py` | an unhandled exception, once, from the catch-all handler |
+| `src/curator/catalog/store_backfill_service.py` | a store walk stopped by a rejected query hash or an ignored filter, an empty category, and a walk that saw fewer products than the store reports |
+| `src/curator/psn/store_client.py` | a store query hash the gateway rejected, before the next one is tried |
+| `src/curator/enrichment_keys_routes.py` | a provider that answered a key check with an error |
+| `src/curator/jobs/ps_plus_walk_scheduler.py` | a scheduled walk that failed, outside any request |
+| `src/curator/jobs/queue_depth_monitor.py` | a queue whose depth could not be read, outside any request |
+| `tests/test_telemetry.py`, `tests/test_routes.py`, `tests/test_enrichment_keys_routes.py` | nothing: they assert the records above |

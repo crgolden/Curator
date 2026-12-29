@@ -1,14 +1,10 @@
-"""Tests for GET/PUT/DELETE /me/refresh-schedule and QueuePublisher.publish_scheduled_library_refresh --
-create_app wired with a hand-written FakeRefreshSchedulesRepository, same DI-seam style as
-test_preferences_routes.py.
-"""
-
 from __future__ import annotations
 
 import json
 import random
-from datetime import UTC, datetime, timedelta
-from typing import get_args
+from dataclasses import astuple
+from datetime import UTC, datetime
+from http import HTTPStatus
 
 import pytest
 from fastapi.testclient import TestClient
@@ -16,14 +12,23 @@ from fastapi.testclient import TestClient
 from curator import refresh_schedules_routes
 from curator.app import create_app
 from curator.deps import PREFERENCE_NOT_LINKED_DETAIL
-from curator.jobs.queue_publisher import IDENTITY_SUB_FIELD, SCHEDULED_FOR_FIELD, QueuePublisher
+from curator.jobs.queue_publisher import (
+    IDENTITY_SUB_FIELD,
+    NO_SCHEDULED_QUEUE_MESSAGE,
+    SCHEDULED_FOR_FIELD,
+    QueuePublisher,
+)
+from curator.openapi_responses import error_detail
 from curator.persistence.crypto import TokenCrypto
 from curator.persistence.refresh_schedules_repository import (
-    CADENCE_DAILY,
-    CADENCE_MONTHLY,
-    CADENCE_WEEKLY,
+    CADENCE_INTERVALS,
+    DELETE_SCHEDULE_SQL,
+    GET_SCHEDULE_SQL,
+    RESTARTS_A_PAUSED_CHAIN,
+    UPSERT_SCHEDULE_SQL,
     Cadence,
     RefreshSchedule,
+    RefreshSchedulesRepository,
     next_run_after,
 )
 from curator.refresh_schedules_routes import (
@@ -31,6 +36,15 @@ from curator.refresh_schedules_routes import (
     NO_SCHEDULE_DETAIL,
     RefreshScheduleRequest,
     RefreshScheduleResponse,
+)
+from curator.testing.generated import (
+    lowercase_token,
+    new_email_address,
+    new_flag,
+    new_identity_sub,
+    new_opaque_token,
+    new_small_count,
+    new_utc_instant,
 )
 from test_routes import (
     FakeRepository,
@@ -41,21 +55,12 @@ from test_routes import (
     _path,
     _seed_link,
 )
-from test_values import (
-    lowercase_token,
-    new_email_address,
-    new_identity_sub,
-    new_opaque_token,
-    new_small_count,
-    new_utc_instant,
-)
 
-_CADENCES: tuple[Cadence, ...] = get_args(Cadence)
+_CADENCES = tuple(Cadence)
+NO_FAILURES = 0
 
 
 class FakeRefreshSchedulesRepository:
-    """Stands in for RefreshSchedulesRepository: in-memory dict of sub -> RefreshSchedule."""
-
     def __init__(self) -> None:
         self.schedules: dict[str, RefreshSchedule] = {}
         self.delete_calls: list[str] = []
@@ -70,7 +75,7 @@ class FakeRefreshSchedulesRepository:
             ps_plus_watch=ps_plus_watch,
             next_run_at=next_run_at,
             last_run_at=None,
-            consecutive_failures=0,
+            consecutive_failures=NO_FAILURES,
             paused_reason=None,
         )
         self.schedules[sub] = schedule
@@ -82,8 +87,6 @@ class FakeRefreshSchedulesRepository:
 
 
 class FakeQueuePublisher:
-    """Records scheduled-refresh publishes; the routes only ever call this one method."""
-
     def __init__(self) -> None:
         self.scheduled_calls: list[tuple[str, datetime]] = []
 
@@ -92,8 +95,6 @@ class FakeQueuePublisher:
 
 
 class FakeSender:
-    """Records Service Bus sends, distinguishing immediate from scheduled."""
-
     def __init__(self) -> None:
         self.sent: list[str] = []
         self.scheduled: list[tuple[str, datetime]] = []
@@ -107,8 +108,6 @@ class FakeSender:
 
 
 class FakeJobRunsRepository:
-    """Records job_runs row creation, so a test can assert a publish path does not create one."""
-
     def __init__(self) -> None:
         self.created: list[tuple[str, str, str | None]] = []
 
@@ -165,28 +164,102 @@ def _published_scheduler() -> tuple[QueuePublisher, FakeSender, FakeJobRunsRepos
     return publisher, sender, job_runs
 
 
-def test_next_run_after_daily_is_one_day_out():
+@pytest.mark.parametrize("cadence", Cadence)
+def test_the_next_run_is_one_interval_of_the_cadence_out(cadence):
     now = new_utc_instant()
 
-    next_run_at = next_run_after(CADENCE_DAILY, now=now)
-
-    assert next_run_at == now + timedelta(days=1)
+    assert next_run_after(cadence, now=now) == now + CADENCE_INTERVALS[cadence]
 
 
-def test_next_run_after_weekly_is_seven_days_out():
-    now = new_utc_instant()
+def test_each_cadence_waits_longer_than_the_one_before_it():
+    intervals = [CADENCE_INTERVALS[cadence] for cadence in (Cadence.DAILY, Cadence.WEEKLY, Cadence.MONTHLY)]
 
-    next_run_at = next_run_after(CADENCE_WEEKLY, now=now)
-
-    assert next_run_at == now + timedelta(days=7)
+    assert intervals == sorted(set(intervals))
 
 
-def test_next_run_after_monthly_is_thirty_days_out():
-    now = new_utc_instant()
+class FakeCursor:
+    def __init__(self, pool):
+        self._pool = pool
 
-    next_run_at = next_run_after(CADENCE_MONTHLY, now=now)
+    async def execute(self, sql, params):
+        self._pool.executed.append((sql, params))
 
-    assert next_run_at == now + timedelta(days=30)
+    async def fetchone(self):
+        return self._pool.row
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
+class FakePool:
+    def __init__(self, row=None):
+        self.row = row
+        self.executed: list[tuple[str, tuple]] = []
+
+    def connection(self):
+        return self
+
+    def cursor(self):
+        return FakeCursor(self)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
+def _stored_schedule() -> RefreshSchedule:
+    return RefreshSchedule(
+        identity_sub=new_identity_sub(),
+        cadence=random.choice(_CADENCES),
+        ps_plus_watch=new_flag(),
+        next_run_at=new_utc_instant(),
+        last_run_at=new_utc_instant(),
+        consecutive_failures=new_small_count(),
+        paused_reason=lowercase_token(),
+    )
+
+
+async def test_the_repository_reads_a_stored_schedule():
+    stored = _stored_schedule()
+    pool = FakePool(row=astuple(stored))
+
+    assert await RefreshSchedulesRepository(pool).get(stored.identity_sub) == stored
+    assert pool.executed == [(GET_SCHEDULE_SQL, (stored.identity_sub,))]
+
+
+async def test_the_repository_reads_no_schedule_for_a_user_with_no_row():
+    assert await RefreshSchedulesRepository(FakePool()).get(new_identity_sub()) is None
+
+
+async def test_the_repository_saves_a_schedule_and_restarts_a_paused_chain():
+    stored = _stored_schedule()
+    pool = FakePool(row=astuple(stored))
+
+    saved = await RefreshSchedulesRepository(pool).upsert(
+        stored.identity_sub,
+        cadence=stored.cadence,
+        ps_plus_watch=stored.ps_plus_watch,
+        next_run_at=stored.next_run_at,
+    )
+
+    assert saved == stored
+    params = (stored.identity_sub, stored.cadence, stored.ps_plus_watch, stored.next_run_at)
+    assert pool.executed == [(UPSERT_SCHEDULE_SQL, params)]
+    assert RESTARTS_A_PAUSED_CHAIN in UPSERT_SCHEDULE_SQL
+
+
+async def test_the_repository_deletes_the_callers_schedule():
+    sub = new_identity_sub()
+    pool = FakePool()
+
+    await RefreshSchedulesRepository(pool).delete(sub)
+
+    assert pool.executed == [(DELETE_SCHEDULE_SQL, (sub,))]
 
 
 def test_get_schedule_without_a_psn_link_is_404():
@@ -195,8 +268,8 @@ def test_get_schedule_without_a_psn_link_is_404():
 
     response = client.get(_path(client, refresh_schedules_routes.get_refresh_schedule), headers=_bearer(caller.token))
 
-    assert response.status_code == 404
-    assert response.json()["detail"] == PREFERENCE_NOT_LINKED_DETAIL
+    assert response.status_code == HTTPStatus.NOT_FOUND
+    assert error_detail(response.json()) == PREFERENCE_NOT_LINKED_DETAIL
 
 
 def test_get_schedule_when_none_is_configured_is_404():
@@ -205,8 +278,8 @@ def test_get_schedule_when_none_is_configured_is_404():
 
     response = client.get(_path(client, refresh_schedules_routes.get_refresh_schedule), headers=_bearer(caller.token))
 
-    assert response.status_code == 404
-    assert response.json()["detail"] == NO_SCHEDULE_DETAIL
+    assert response.status_code == HTTPStatus.NOT_FOUND
+    assert error_detail(response.json()) == NO_SCHEDULE_DETAIL
 
 
 def test_put_schedule_without_a_psn_link_is_404_and_stores_nothing():
@@ -217,8 +290,8 @@ def test_put_schedule_without_a_psn_link_is_404_and_stores_nothing():
         _schedule_path(client), json=_schedule_body(random.choice(_CADENCES)), headers=_bearer(caller.token)
     )
 
-    assert response.status_code == 404
-    assert response.json()["detail"] == PREFERENCE_NOT_LINKED_DETAIL
+    assert response.status_code == HTTPStatus.NOT_FOUND
+    assert error_detail(response.json()) == PREFERENCE_NOT_LINKED_DETAIL
     assert schedules.schedules == {}
     assert publisher.scheduled_calls == []
 
@@ -232,14 +305,14 @@ def test_put_schedule_stores_it_and_publishes_the_first_run():
         _schedule_path(client), json=_schedule_body(cadence, ps_plus_watch=True), headers=_bearer(caller.token)
     )
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     stored = schedules.schedules[caller.sub]
     assert RefreshScheduleResponse.model_validate(response.json()) == RefreshScheduleResponse(
         cadence=cadence,
         ps_plus_watch=True,
         next_run_at=stored.next_run_at,
         last_run_at=None,
-        consecutive_failures=0,
+        consecutive_failures=NO_FAILURES,
         paused_reason=None,
     )
     assert stored.cadence == cadence
@@ -255,23 +328,23 @@ def test_put_schedule_is_refused_when_no_queue_is_configured_rather_than_storing
         _schedule_path(client), json=_schedule_body(random.choice(_CADENCES)), headers=_bearer(caller.token)
     )
 
-    assert response.status_code == 503
-    assert response.json()["detail"] == NO_QUEUE_DETAIL
+    assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+    assert error_detail(response.json()) == NO_QUEUE_DETAIL
     assert schedules.schedules == {}
 
 
 def test_put_schedule_accepts_a_daily_cadence_and_schedules_the_first_run_a_day_out():
     caller = _Caller()
     client, schedules, publisher = _build(caller, linked=True)
+    asked_at = datetime.now(UTC)
 
-    response = client.put(_schedule_path(client), json=_schedule_body(CADENCE_DAILY), headers=_bearer(caller.token))
+    response = client.put(_schedule_path(client), json=_schedule_body(Cadence.DAILY), headers=_bearer(caller.token))
 
-    assert response.status_code == 200
-    assert RefreshScheduleResponse.model_validate(response.json()).cadence == CADENCE_DAILY
-    assert schedules.schedules[caller.sub].cadence == CADENCE_DAILY
+    assert response.status_code == HTTPStatus.OK
+    assert RefreshScheduleResponse.model_validate(response.json()).cadence == Cadence.DAILY
+    assert schedules.schedules[caller.sub].cadence == Cadence.DAILY
     _, published_at = publisher.scheduled_calls[0]
-    assert published_at - datetime.now(UTC) < timedelta(days=1)
-    assert published_at - datetime.now(UTC) > timedelta(hours=23)
+    assert asked_at <= published_at - CADENCE_INTERVALS[Cadence.DAILY] <= datetime.now(UTC)
 
 
 def test_put_schedule_rejects_an_unknown_cadence():
@@ -280,23 +353,23 @@ def test_put_schedule_rejects_an_unknown_cadence():
 
     response = client.put(_schedule_path(client), json=_body_with_an_unknown_cadence(), headers=_bearer(caller.token))
 
-    assert response.status_code == 422
+    assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
     assert schedules.schedules == {}
 
 
 def test_put_schedule_replaces_an_existing_one_and_publishes_again():
     caller = _Caller()
     client, schedules, publisher = _build(caller, linked=True)
-    client.put(_schedule_path(client), json=_schedule_body(CADENCE_WEEKLY), headers=_bearer(caller.token))
+    client.put(_schedule_path(client), json=_schedule_body(Cadence.WEEKLY), headers=_bearer(caller.token))
     first_next_run_at = schedules.schedules[caller.sub].next_run_at
 
     response = client.put(
-        _schedule_path(client), json=_schedule_body(CADENCE_MONTHLY, ps_plus_watch=True), headers=_bearer(caller.token)
+        _schedule_path(client), json=_schedule_body(Cadence.MONTHLY, ps_plus_watch=True), headers=_bearer(caller.token)
     )
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     stored = schedules.schedules[caller.sub]
-    assert stored.cadence == CADENCE_MONTHLY
+    assert stored.cadence == Cadence.MONTHLY
     assert stored.ps_plus_watch is True
     assert publisher.scheduled_calls == [(caller.sub, first_next_run_at), (caller.sub, stored.next_run_at)]
 
@@ -312,7 +385,7 @@ def test_put_schedule_with_the_same_cadence_keeps_the_next_run_and_publishes_not
         _schedule_path(client), json=_schedule_body(cadence, ps_plus_watch=True), headers=_bearer(caller.token)
     )
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     assert schedules.schedules[caller.sub].ps_plus_watch is True
     assert schedules.schedules[caller.sub].next_run_at == first_next_run_at
     assert publisher.scheduled_calls == [(caller.sub, first_next_run_at)]
@@ -335,7 +408,7 @@ def test_put_schedule_on_a_paused_chain_restarts_it_from_now_even_with_the_same_
 
     response = client.put(_schedule_path(client), json=_schedule_body(cadence), headers=_bearer(caller.token))
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     restarted_next_run_at = schedules.schedules[caller.sub].next_run_at
     assert restarted_next_run_at > datetime.now(UTC)
     assert publisher.scheduled_calls == [(caller.sub, restarted_next_run_at)]
@@ -350,7 +423,7 @@ def test_delete_schedule_removes_it():
         _path(client, refresh_schedules_routes.delete_refresh_schedule), headers=_bearer(caller.token)
     )
 
-    assert response.status_code == 204
+    assert response.status_code == HTTPStatus.NO_CONTENT
     assert schedules.schedules == {}
     assert schedules.delete_calls == [caller.sub]
 
@@ -385,5 +458,7 @@ async def test_publish_scheduled_library_refresh_without_a_configured_queue_rais
     identity_sub = new_identity_sub()
     scheduled_for = new_utc_instant()
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError) as refused:
         await publisher.publish_scheduled_library_refresh(identity_sub, scheduled_for)
+
+    assert str(refused.value) == NO_SCHEDULED_QUEUE_MESSAGE

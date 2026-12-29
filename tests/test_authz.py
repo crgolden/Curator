@@ -1,14 +1,3 @@
-"""Structural authorization tests: prove the "bearer tokens gate everything, subs never cross" property
-that ``curator.deps.require_bearer``/``require_verified_caller`` and ``curator.psn_routes`` claim in their
-module docstrings, rather than just spot-checking individual status codes.
-
-Reuses ``test_routes``'s hand-written fakes (``FakeRepository``, ``FakeAgentFactory``,
-``FakeTokenValidator``, ``_build``, ``_make_settings``, ``_claims``, ``_bearer``) instead of duplicating
-them -- pytest's rootdir-relative import inserts ``tests/`` onto ``sys.path``, so a bare
-``from test_routes import ...`` resolves the sibling test module the same way ``test_routes.py`` resolves
-``curator.*``. No ``unittest.mock`` anywhere, matching the persistence- and route-layer test style.
-"""
-
 from __future__ import annotations
 
 import json
@@ -21,7 +10,6 @@ from fastapi.routing import iter_route_contexts
 from fastapi.testclient import TestClient
 
 from audit_fakes import RecordingAuditRepository
-from authz_constants import ALLOWED_PATH_PARAMETERS
 from curator import (
     catalog_routes,
     collections_routes,
@@ -47,9 +35,19 @@ from curator.app import create_app
 from curator.deps import require_bearer
 from curator.http_headers import BEARER_SCHEME, WWW_AUTHENTICATE_HEADER
 from curator.me_routes import MeResponse
+from curator.openapi_responses import error_detail
 from curator.persistence.crypto import TokenCrypto
 from curator.persistence.repository import LinkRecord
 from curator.psn_routes import LinkRequest
+from curator.testing.generated import (
+    new_account_id,
+    new_email_address,
+    new_identity_sub,
+    new_opaque_token,
+    new_short_interval,
+    new_utc_instant,
+)
+from curator.testing.path_parameters import ALLOWED_PATH_PARAMETERS
 from curator.token_response import ACCESS_TOKEN_KEY, REFRESH_TOKEN_KEY
 from curator.token_validation import AUTHORITY_UNAVAILABLE_DETAIL, AuthorityUnavailableError, TokenClaims
 from test_routes import (
@@ -62,14 +60,6 @@ from test_routes import (
     _build,
     _claims,
     _make_settings,
-)
-from test_values import (
-    new_account_id,
-    new_email_address,
-    new_identity_sub,
-    new_opaque_token,
-    new_short_interval,
-    new_utc_instant,
 )
 
 _BEARER_REQUIRED_HANDLERS = [
@@ -172,19 +162,12 @@ _BEARER_REQUIRED_HANDLERS = [
 
 
 def _dependency_calls(dependant):
-    """Every callable in one route's dependency tree, the endpoint itself included."""
     yield dependant.call
     for sub_dependant in dependant.dependencies:
         yield from _dependency_calls(sub_dependant)
 
 
 def _effective_routes(app):
-    """Every route the app dispatches to, with its included prefix and dependencies applied.
-
-    Since FastAPI 0.137 ``app.routes`` holds one ``_IncludedRouter`` per ``include_router`` call rather than
-    the routes themselves, so iterating it directly sees no API route at all -- and a detector built on it
-    passes with nothing to check. ``iter_route_contexts`` is the public walk over the effective routes.
-    """
     return [context.route for context in iter_route_contexts(app.routes)]
 
 
@@ -207,12 +190,6 @@ def _route_for(app, handler):
 
 
 def _request_line_for(app, handler) -> tuple[str, str]:
-    """The one method ``handler`` answers, and its path with every parameter filled by a generated value.
-
-    The path comes from the route declaration itself (``url_path_for``), so a test names the handler and
-    never restates the URL; the generated parameters are never judged, because every listed route refuses
-    the request before its body runs.
-    """
     route = _route_for(app, handler)
     (method,) = route.methods
     parameters = {name: uuid.uuid4().hex for name in route.param_convertors}
@@ -224,32 +201,12 @@ def _path_parameter_names(app) -> set[str]:
 
 
 def test_every_route_behind_require_bearer_is_listed_in_bearer_required_handlers():
-    """``_BEARER_REQUIRED_HANDLERS`` is hand-maintained and feeds three ``parametrize`` decorators, so a
-    protected route missing from it is never asserted at all and the suite still passes. This is the check
-    that discriminates: it asks the app which routes actually reach
-    :func:`~curator.deps.require_bearer` -- directly or through ``require_verified_caller``/
-    ``require_admin`` -- and fails naming any the list does not cover.
-
-    ``optional_bearer`` routes are excluded for free rather than by an exception list: it calls
-    ``require_bearer`` from its own body, so it never appears in the dependency graph, which is the same
-    reason those routes answer anonymously.
-
-    The list stays a hand-written policy rather than a list derived from the app, so a route that loses its
-    ``require_bearer`` dependency still fails the three tests below instead of silently leaving them.
-    """
     client, *_ = _build()
 
     assert _unlisted_bearer_routes(client.app) == []
 
 
 class RecordingRepository(FakeRepository):
-    """``FakeRepository`` plus an unfiltered log of every ``sub`` any method was called with.
-
-    Used to prove a request made as one user never causes the repository to be consulted about another
-    user's data -- the sub-tracking is generic (every method that takes a ``sub`` is wrapped) rather than
-    hand-picking which methods "should" matter.
-    """
-
     def __init__(self) -> None:
         super().__init__()
         self.all_subs_seen: list[str] = []
@@ -294,8 +251,6 @@ class RecordingRepository(FakeRepository):
 def _seed_custom_link(
     repo: RecordingRepository, crypto: TokenCrypto, sub: str, account_id: str, verified_at: datetime
 ) -> LinkRecord:
-    """Seed a link with values distinguishable per-user (unlike ``test_routes._seed_link``'s fixed
-    timestamps), so isolation between two users' rows is actually observable in assertions."""
     encrypted = crypto.encrypt(
         json.dumps({ACCESS_TOKEN_KEY: new_opaque_token(), REFRESH_TOKEN_KEY: new_opaque_token()}).encode()
     )
@@ -344,8 +299,6 @@ def test_bearer_required_routes_document_the_bearer_refusals(handler):
 
 
 class UnreachableAuthorityValidator:
-    """Stands in for ``JwtValidator`` while Identity is down: reaches no verdict on any token at all."""
-
     def validate(self, token: str) -> TokenClaims:
         raise AuthorityUnavailableError(AUTHORITY_UNAVAILABLE_DETAIL)
 
@@ -359,7 +312,7 @@ def test_bearer_required_routes_answer_503_when_identity_cannot_be_reached(handl
 
     assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
     assert WWW_AUTHENTICATE_HEADER not in response.headers
-    assert response.json()["detail"] == AUTHORITY_UNAVAILABLE_DETAIL
+    assert error_detail(response.json()) == AUTHORITY_UNAVAILABLE_DETAIL
 
 
 def test_cross_user_isolation_between_two_established_callers():
@@ -426,24 +379,6 @@ def test_cross_user_isolation_between_two_established_callers():
 
 
 def test_no_route_exposes_a_caller_suppliable_user_identifier_path_parameter():
-    """No route path parameter may be a "target user" identifier (a ``{sub}``-shaped segment letting one
-    user name another's data) -- every route still keys identity exclusively off the validated token's own
-    ``sub``. Every other parameter names a *resource* (a console, collection definition, storage device,
-    game, chat group, PSN title, online id, platform, enrichment provider, job run, share slug or profile
-    link site), never a user. ``consoles_routes`` and its siblings re-check the resource's ownership against
-    the caller's own ``sub`` before acting (see ``test_consoles_routes.py``); ``trophy_routes`` needs no such
-    check because ``np_communication_id`` only ever selects *which title* to read the caller's own trophy
-    data for -- there is no cross-user data reachable through it.
-
-    ``{sub}`` (``curator.profile_routes``'s ``/users/{sub}/...`` family) is the one deliberate exception
-    that *does* name another user's account, on purpose -- see that module's docstring and
-    ``curator.deps``'s module docstring for the full rationale (viewer-B-looks-at-owner-A's-public-profile,
-    always using B's own stored PSN session, never A's).
-
-    The set is compared for equality, so a new path parameter fails here until someone decides which kind
-    it names, and a walk that saw no route (the ``app.routes`` blindness above) fails rather than passing
-    with nothing checked.
-    """
     client, *_ = _build()
 
     assert _path_parameter_names(client.app) == ALLOWED_PATH_PARAMETERS

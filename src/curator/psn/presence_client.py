@@ -1,10 +1,3 @@
-"""Async client for PSN presence data.
-
-No persistence anywhere in this module -- presence is inherently live/ephemeral data; caching it would
-just serve stale/wrong answers to the one question it exists to answer ("what is this user doing right
-now").
-"""
-
 from __future__ import annotations
 
 from collections.abc import Callable, Coroutine
@@ -27,6 +20,12 @@ PLATFORM_KEY: Final = "platform"
 LAST_ONLINE_DATE_KEY: Final = "lastOnlineDate"
 TITLE_NAME_KEY: Final = "titleName"
 ACCOUNT_IDS_PARAM: Final = "accountIds"
+ACCOUNT_IDS_SEPARATOR: Final = ","
+BASIC_PRESENCE_PARAMS: Final = {
+    "type": "primary",
+    "platforms": "PS4,PS5,MOBILE_APP,PSPC",
+    "withOwnGameTitleInfo": "true",
+}
 
 
 def basic_presences_url(account_id: str) -> str:
@@ -38,7 +37,6 @@ def batch_basic_presences_url() -> str:
 
 
 def _presence_from_basic(basic: dict[str, Any]) -> Presence:
-    """Build a :class:`~curator.psn.models.Presence` from a PSN ``basicPresence`` object."""
     platform_info = basic.get(PRIMARY_PLATFORM_INFO_KEY) or {}
     games = basic.get(GAME_TITLE_INFO_LIST_KEY) or []
     return Presence(
@@ -50,21 +48,10 @@ def _presence_from_basic(basic: dict[str, Any]) -> Presence:
 
 
 class PresenceClient:
-    """PSN online-presence operations.
-
-    :param session: The authenticated :class:`~curator.psn.session.PsnSession` to call through.
-    """
-
     def __init__(self, session: PsnSession) -> None:
         self._session = session
 
     async def presence(self, online_id: str | None = None, account_id: str | None = None) -> Presence:
-        """Get a user's current online presence (status, platform, current game).
-
-        :param online_id: Target user's online id; omit for the authenticated user.
-        :param account_id: Target user's account id.
-        :returns: The :class:`~curator.psn.models.Presence`.
-        """
         return await self._session.run_with_reauth(lambda: self._presence(online_id, account_id))
 
     async def _presence(self, online_id: str | None, account_id: str | None) -> Presence:
@@ -72,32 +59,20 @@ class PresenceClient:
         data = (
             await self._session.get(
                 basic_presences_url(target_account_id),
-                params={"type": "primary", "platforms": "PS4,PS5,MOBILE_APP,PSPC", "withOwnGameTitleInfo": "true"},
+                params=BASIC_PRESENCE_PARAMS,
             )
         ).json()
         basic = data.get(BASIC_PRESENCE_KEY, data) if isinstance(data, dict) else {}
         return _presence_from_basic(basic)
 
     async def presence_batch(self, account_ids: list[str]) -> dict[str, Presence]:
-        """Get the current presence of many accounts in one request, keyed by account id.
-
-        More efficient than calling :meth:`presence` per user.
-
-        :param account_ids: The target account ids.
-        :returns: A dict mapping each account id to its :class:`~curator.psn.models.Presence`.
-        """
         return await self._session.run_with_reauth(lambda: self._presence_batch(account_ids))
 
     async def _presence_batch(self, account_ids: list[str]) -> dict[str, Presence]:
         data = (
             await self._session.get(
                 batch_basic_presences_url(),
-                params={
-                    "type": "primary",
-                    ACCOUNT_IDS_PARAM: ",".join(account_ids),
-                    "platforms": "PS4,PS5,MOBILE_APP,PSPC",
-                    "withOwnGameTitleInfo": "true",
-                },
+                params={**BASIC_PRESENCE_PARAMS, ACCOUNT_IDS_PARAM: ACCOUNT_IDS_SEPARATOR.join(account_ids)},
             )
         ).json()
         basic_presences = data.get(BASIC_PRESENCES_KEY) or [] if isinstance(data, dict) else []
@@ -108,8 +83,4 @@ class PresenceClient:
         }
 
 
-PresenceClientFactory = Callable[[str], Coroutine[Any, Any, "PresenceClient"]]
-"""Builds a raw :class:`PresenceClient` (never cached -- presence is live-only) for a given Identity
-``sub``. Requires an existing PSN link. Lives alongside :class:`PresenceClient` (rather than in
-``curator.app``, where it's built) so both ``curator.app`` and ``curator.presence_routes`` can import it
-without the two importing each other -- mirrors ``curator.psn.trophy_client.TrophyClientFactory``."""
+type PresenceClientFactory = Callable[[str], Coroutine[Any, Any, PresenceClient]]

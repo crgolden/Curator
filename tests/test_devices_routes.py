@@ -1,7 +1,3 @@
-"""Tests for GET /devices -- create_app wired with a hand-written fake devices_client_factory, mirroring
-test_trophy_routes.py's style.
-"""
-
 from __future__ import annotations
 
 from dataclasses import replace
@@ -17,12 +13,12 @@ from curator.app import create_app
 from curator.audit.repository import ACTION_DEVICES_FETCH, OUTCOME_COMPLETED, OUTCOME_FAILED
 from curator.deps import HARVEST_DEVICES, PREFERENCE_NOT_LINKED_DETAIL, preference_disabled_detail
 from curator.devices_routes import AccountDeviceResponse, DevicesResponse
+from curator.openapi_responses import error_detail
 from curator.persistence.crypto import TokenCrypto
 from curator.psn.device_registrations import collapse_by_device_id as _collapse_by_device_id
 from curator.psn.errors import PsnAuthError
 from curator.psn.models import AccountDevice
-from test_routes import FakeRepository, FakeTokenValidator, _bearer, _claims, _make_settings, _path, _seed_link
-from test_values import (
+from curator.testing.generated import (
     lowercase_token,
     new_console_id,
     new_device_id,
@@ -35,6 +31,7 @@ from test_values import (
     token_from_first_half_of_alphabet,
     token_from_second_half_of_alphabet,
 )
+from test_routes import FakeRepository, FakeTokenValidator, _bearer, _claims, _make_settings, _path, _seed_link
 
 SUB = new_identity_sub()
 EMAIL = new_email_address()
@@ -65,8 +62,6 @@ def _expected_response(device: AccountDevice, linked_console_id: str | None) -> 
 
 
 class FakeSocialClient:
-    """Stands in for SocialClient: canned devices() result, or raises PsnAuthError when armed."""
-
     def __init__(self, devices=None, *, raise_auth_error=False):
         self.device_list: list[AccountDevice] = list(devices) if devices is not None else [_account_device()]
         self.raise_auth_error = raise_auth_error
@@ -78,8 +73,6 @@ class FakeSocialClient:
 
 
 class FakeSocialClientFactory:
-    """Records every ``sub`` requested; raises ``RuntimeError`` for any ``sub`` not explicitly linked."""
-
     def __init__(self):
         self.linked: dict[str, FakeSocialClient] = {}
         self.calls: list[str] = []
@@ -124,10 +117,6 @@ def _build_linked(social_client_factory=None, collections_repository=None):
 
 
 def test_repeated_registrations_of_one_device_collapse_to_a_single_entry():
-    """PSN returns one row per activation, so a re-registered device repeats under one device_id.
-
-    Observed live: two PS3 rows 267ms apart plus a third months later, all sharing one device_id.
-    """
     repeated_device_id = new_device_id()
     other_device_id = new_device_id()
     repeated_device_type = lowercase_token().upper()
@@ -165,8 +154,16 @@ def test_repeated_registrations_of_one_device_collapse_to_a_single_entry():
     collapsed = _collapse_by_device_id(devices)
 
     assert [d.device_id for d in collapsed] == [repeated_device_id, other_device_id]
-    assert collapsed[0].activation_date == latest_activation, "the most recent activation wins"
-    assert collapsed[0].device_name == older_device_name, "a name from an older row beats the newer row's null"
+    assert collapsed[0].activation_date == latest_activation
+    assert collapsed[0].device_name == older_device_name
+
+
+def test_a_registration_with_an_activation_date_beats_one_without():
+    undated = replace(_account_device(), activation_date=None)
+    dated = replace(undated, activation_date=new_utc_instant().isoformat())
+
+    assert _collapse_by_device_id([undated, dated]) == [dated]
+    assert _collapse_by_device_id([dated, undated]) == [dated]
 
 
 def test_collapsing_preserves_first_seen_order():
@@ -194,7 +191,7 @@ def test_devices_without_an_id_are_kept_rather_than_merged_together():
 
     collapsed = _collapse_by_device_id(devices)
 
-    assert len(collapsed) == len(devices), "nothing identifies these well enough to treat them as the same device"
+    assert len(collapsed) == len(devices)
 
 
 def _get_devices(client):
@@ -216,7 +213,7 @@ def test_get_devices_returns_one_row_per_device_after_collapsing():
 
     expected = DevicesResponse(devices=[_expected_response(latest_registration, None)])
     body = DevicesResponse.model_validate(response.json())
-    assert body == expected, "the response must never carry the same device_id twice"
+    assert body == expected
 
 
 def test_get_devices_annotates_a_linked_console_without_a_second_call():
@@ -250,7 +247,7 @@ def test_get_devices_no_link_is_404():
     client, _ = _build()
     response = _get_devices(client)
     assert response.status_code == HTTPStatus.NOT_FOUND
-    assert response.json()["detail"] == PREFERENCE_NOT_LINKED_DETAIL
+    assert error_detail(response.json()) == PREFERENCE_NOT_LINKED_DETAIL
 
 
 def test_get_devices_harvest_devices_disabled_is_403():
@@ -261,7 +258,7 @@ def test_get_devices_harvest_devices_disabled_is_403():
 
     response = _get_devices(client)
     assert response.status_code == HTTPStatus.FORBIDDEN
-    assert response.json()["detail"] == preference_disabled_detail(HARVEST_DEVICES)
+    assert error_detail(response.json()) == preference_disabled_detail(HARVEST_DEVICES)
 
 
 def test_get_devices_happy_path():

@@ -1,330 +1,355 @@
-"""Tests for JwtValidator: a locally generated RSA key signs tokens with joserfc, and a fake ``fetch_json``
-serves the discovery document + JWKS -- no network access, no real Identity instance.
-
-The second half covers the other outcome: Identity being unreachable, which is
-:class:`AuthorityUnavailableError` and not a :class:`TokenError`. Both halves are needed together --
-proving the outage path raises the new type is worth nothing without the existing tests proving a genuinely
-bad token still raises the old one."""
-
 from __future__ import annotations
 
 import json
 import time
 import urllib.error
+from collections.abc import Callable
 from http import HTTPStatus
+from typing import Any, Final
 
 import pytest
-from joserfc import jwt
-from joserfc.errors import JoseError
-from joserfc.jwk import RSAKey
-
-from curator.token_validation import (
-    _ALGORITHMS,
-    EMAIL_CLAIM,
-    IAT_CLAIM,
-    JWKS_URI_KEY,
-    SCOPE_CLAIM,
-    SUB_CLAIM,
-    AuthorityUnavailableError,
-    JwtValidator,
-    TokenError,
-    _parse_scopes,
-    discovery_url,
+from joserfc.errors import (
+    BadSignatureError,
+    ExpiredTokenError,
+    InvalidClaimError,
+    InvalidKeyIdError,
+    JoseError,
 )
-from test_values import (
+
+from curator.settings import TRUE_SPELLING
+from curator.testing.generated import (
     lowercase_token,
     new_access_token_lifetime_seconds,
+    new_blank,
     new_email_address,
     new_endpoint_url,
     new_identity_sub,
     new_positive_count,
+    new_url_on_host,
+)
+from curator.testing.signed_tokens import SigningKey, new_signing_key, published, unimportable_key_set
+from curator.token_validation import (
+    ADMIN_CLAIM,
+    AUTHORITY_UNAVAILABLE_DETAIL,
+    CLIENT_ID_CLAIM,
+    EMAIL_CLAIM,
+    EXPIRY_CLAIM,
+    IAT_CLAIM,
+    ISSUER_CLAIM,
+    JWKS_URI_KEY,
+    MISSING_IAT_MESSAGE,
+    MISSING_SUB_MESSAGE,
+    SCOPE_CLAIM,
+    SUB_CLAIM,
+    SUB_NOT_A_USER_ID_MESSAGE,
+    TOKEN_ID_CLAIM,
+    AuthorityUnavailableError,
+    JwtValidator,
+    TokenClaims,
+    TokenError,
+    discovery_url,
 )
 
-AUTHORITY = new_endpoint_url()
-DISCOVERY_URL = discovery_url(AUTHORITY)
-JWKS_URL = f"{AUTHORITY}/{lowercase_token()}"
-SUB = new_identity_sub()
-EMAIL = new_email_address()
-SCOPES = (lowercase_token(), lowercase_token())
-_SIGNING_ALGORITHM = _ALGORITHMS[0]
+AUTHORITY: Final = new_endpoint_url()
+DISCOVERY_URL: Final = discovery_url(AUTHORITY)
+JWKS_URL: Final = new_url_on_host(lowercase_token())
+SUB: Final = new_identity_sub()
+EMAIL: Final = new_email_address()
+FIRST_SCOPE: Final = lowercase_token()
+SECOND_SCOPE: Final = lowercase_token()
+SCOPES: Final = (FIRST_SCOPE, SECOND_SCOPE)
 
 
-def _generate_key(kid: str) -> RSAKey:
-    return RSAKey.generate_key(2048, {"kid": kid, "use": "sig", "alg": _SIGNING_ALGORITHM}, private=True)
-
-
-def _sign(key: RSAKey, kid: str, **payload_overrides: object) -> str:
+def _claims() -> dict[str, Any]:
     now = int(time.time())
-    payload = {
-        "iss": AUTHORITY,
+    return {
+        ISSUER_CLAIM: AUTHORITY,
         SUB_CLAIM: SUB,
         EMAIL_CLAIM: EMAIL,
         SCOPE_CLAIM: list(SCOPES),
         IAT_CLAIM: now,
-        "exp": now + new_access_token_lifetime_seconds(),
+        EXPIRY_CLAIM: now + new_access_token_lifetime_seconds(),
     }
-    payload.update(payload_overrides)
-    header = {"alg": _SIGNING_ALGORITHM, "kid": kid}
-    return jwt.encode(header, payload, key)
+
+
+def _claims_without(claim: str) -> dict[str, Any]:
+    claims = _claims()
+    del claims[claim]
+    return claims
 
 
 class FakeFetcher:
-    """Serves canned discovery/JWKS documents; records every URL fetched."""
-
-    def __init__(self, jwks: dict):
-        self.jwks = jwks
+    def __init__(self, key_set: dict[str, Any]) -> None:
+        self.answers: dict[str, dict[str, Any]] = {DISCOVERY_URL: {JWKS_URI_KEY: JWKS_URL}, JWKS_URL: key_set}
         self.urls: list[str] = []
 
-    def __call__(self, url: str) -> dict:
+    def __call__(self, url: str) -> dict[str, Any]:
         self.urls.append(url)
-        if url == DISCOVERY_URL:
-            return {JWKS_URI_KEY: JWKS_URL}
-        if url == JWKS_URL:
-            return self.jwks
-        raise AssertionError(f"unexpected fetch: {url}")
+        return self.answers[url]
 
 
-def _make_validator(jwks: dict) -> tuple[JwtValidator, FakeFetcher]:
-    fetcher = FakeFetcher(jwks)
-    return JwtValidator(AUTHORITY, fetch_json=fetcher), fetcher
+class FailingFetcher:
+    def __init__(self, failure: Exception) -> None:
+        self.failure = failure
+
+    def __call__(self, url: str) -> dict[str, Any]:
+        raise self.failure
+
+
+class KeySetRefetchFails(FakeFetcher):
+    def __init__(self, key_set: dict[str, Any], failure: Exception) -> None:
+        super().__init__(key_set)
+        self.failure = failure
+
+    def __call__(self, url: str) -> dict[str, Any]:
+        if url in self.urls and url == JWKS_URL:
+            self.urls.append(url)
+            raise self.failure
+        return super().__call__(url)
+
+
+def _validated(claims: dict[str, Any]) -> TokenClaims:
+    key = new_signing_key()
+    return JwtValidator(AUTHORITY, fetch_json=FakeFetcher(published(key))).validate(key.sign(claims))
+
+
+def _validate_through(fetch_json: Callable[[str], dict[str, Any]], key: SigningKey) -> TokenClaims:
+    return JwtValidator(AUTHORITY, fetch_json=fetch_json).validate(key.sign(_claims()))
 
 
 def test_valid_token_is_accepted_and_claims_extracted():
-    kid = lowercase_token()
-    key = _generate_key(kid)
-    jwks = {"keys": [key.as_dict(private=False)]}
-    validator, _fetcher = _make_validator(jwks)
-    token = _sign(key, kid)
-
-    claims = validator.validate(token)
+    claims = _validated(_claims())
 
     assert claims.sub == SUB
     assert claims.email == EMAIL
     assert claims.scopes == SCOPES
-    assert claims.has_scope(SCOPES[0]) is True
+    assert claims.has_scope(FIRST_SCOPE) is True
     assert claims.iat.tzinfo is not None
+    assert claims.is_admin is False
+
+
+def test_the_client_and_the_tokens_own_id_are_extracted():
+    client_id, token_id = lowercase_token(), new_identity_sub()
+
+    claims = _validated(_claims() | {CLIENT_ID_CLAIM: client_id, TOKEN_ID_CLAIM: token_id})
+
+    assert claims.client_id == client_id
+    assert claims.token_id == token_id
 
 
 def test_wrong_signature_is_rejected():
-    kid = lowercase_token()
-    key = _generate_key(kid)
-    impostor_key_with_the_same_kid = _generate_key(kid)
-    jwks = {"keys": [key.as_dict(private=False)]}
-    validator, _fetcher = _make_validator(jwks)
-    token = _sign(impostor_key_with_the_same_kid, kid)
+    key = new_signing_key()
+    impostor_with_the_same_kid = new_signing_key(key.kid)
+    fetcher = FakeFetcher(published(key))
 
-    with pytest.raises(TokenError):
-        validator.validate(token)
+    with pytest.raises(TokenError) as refused:
+        _validate_through(fetcher, impostor_with_the_same_kid)
+
+    assert isinstance(refused.value.__cause__, BadSignatureError)
 
 
 def test_wrong_issuer_is_rejected():
-    kid = lowercase_token()
-    key = _generate_key(kid)
-    jwks = {"keys": [key.as_dict(private=False)]}
-    validator, _fetcher = _make_validator(jwks)
-    token = _sign(key, kid, iss=new_endpoint_url())
+    claims = _claims() | {ISSUER_CLAIM: new_endpoint_url()}
 
-    with pytest.raises(TokenError):
-        validator.validate(token)
+    with pytest.raises(TokenError) as refused:
+        _validated(claims)
+
+    assert isinstance(refused.value.__cause__, InvalidClaimError)
 
 
 def test_expired_token_is_rejected():
-    kid = lowercase_token()
-    key = _generate_key(kid)
-    jwks = {"keys": [key.as_dict(private=False)]}
-    validator, _fetcher = _make_validator(jwks)
     expired_at = int(time.time()) - new_positive_count()
-    issued_at = expired_at - new_access_token_lifetime_seconds()
-    token = _sign(key, kid, iat=issued_at, exp=expired_at)
+    claims = _claims() | {
+        IAT_CLAIM: expired_at - new_access_token_lifetime_seconds(),
+        EXPIRY_CLAIM: expired_at,
+    }
 
-    with pytest.raises(TokenError):
-        validator.validate(token)
+    with pytest.raises(TokenError) as refused:
+        _validated(claims)
+
+    assert isinstance(refused.value.__cause__, ExpiredTokenError)
 
 
 def test_scope_as_space_delimited_string_is_accepted():
-    kid = lowercase_token()
-    key = _generate_key(kid)
-    jwks = {"keys": [key.as_dict(private=False)]}
-    validator, _fetcher = _make_validator(jwks)
-    token = _sign(key, kid, **{SCOPE_CLAIM: " ".join(SCOPES)})
-
-    claims = validator.validate(token)
+    claims = _validated(_claims() | {SCOPE_CLAIM: f"{FIRST_SCOPE} {SECOND_SCOPE}"})
 
     assert claims.scopes == SCOPES
 
 
 def test_scope_as_json_array_is_accepted():
-    kid = lowercase_token()
-    key = _generate_key(kid)
-    jwks = {"keys": [key.as_dict(private=False)]}
-    validator, _fetcher = _make_validator(jwks)
-    token = _sign(key, kid, **{SCOPE_CLAIM: [SCOPES[0]]})
+    claims = _validated(_claims() | {SCOPE_CLAIM: [FIRST_SCOPE]})
 
-    claims = validator.validate(token)
+    assert claims.scopes == (FIRST_SCOPE,)
 
-    assert claims.scopes == (SCOPES[0],)
+
+def test_a_blank_scope_grants_no_scope():
+    claims = _validated(_claims() | {SCOPE_CLAIM: new_blank()})
+
+    assert claims.scopes == ()
+
+
+def test_a_token_with_no_scope_claim_grants_no_scope():
+    claims = _validated(_claims_without(SCOPE_CLAIM))
+
+    assert claims.scopes == ()
+
+
+@pytest.mark.parametrize("spelling", [True, TRUE_SPELLING])
+def test_a_true_admin_claim_marks_the_caller_an_admin(spelling: object):
+    claims = _validated(_claims() | {ADMIN_CLAIM: spelling})
+
+    assert claims.is_admin is True
+
+
+def test_the_true_spelling_of_an_admin_claim_is_read_whatever_its_case():
+    claims = _validated(_claims() | {ADMIN_CLAIM: TRUE_SPELLING.upper()})
+
+    assert claims.is_admin is True
+
+
+def test_a_false_admin_claim_leaves_the_caller_no_admin():
+    claims = _validated(_claims() | {ADMIN_CLAIM: False})
+
+    assert claims.is_admin is False
+
+
+def test_an_admin_claim_holding_other_text_leaves_the_caller_no_admin():
+    claims = _validated(_claims() | {ADMIN_CLAIM: lowercase_token()})
+
+    assert claims.is_admin is False
+
+
+def test_an_admin_claim_holding_a_number_leaves_the_caller_no_admin():
+    claims = _validated(_claims() | {ADMIN_CLAIM: new_positive_count()})
+
+    assert claims.is_admin is False
 
 
 def test_missing_sub_is_rejected():
-    kid = lowercase_token()
-    key = _generate_key(kid)
-    jwks = {"keys": [key.as_dict(private=False)]}
-    validator, _fetcher = _make_validator(jwks)
-    now = int(time.time())
-    header = {"alg": _SIGNING_ALGORITHM, "kid": kid}
-    payload = {"iss": AUTHORITY, EMAIL_CLAIM: EMAIL, IAT_CLAIM: now, "exp": now + new_access_token_lifetime_seconds()}
-    token = jwt.encode(header, payload, key)
+    claims = _claims_without(SUB_CLAIM)
 
-    with pytest.raises(TokenError):
-        validator.validate(token)
+    with pytest.raises(TokenError) as refused:
+        _validated(claims)
+
+    assert str(refused.value) == MISSING_SUB_MESSAGE
+
+
+def test_a_sub_that_is_not_a_user_id_is_rejected():
+    claims = _claims() | {SUB_CLAIM: lowercase_token()}
+
+    with pytest.raises(TokenError) as refused:
+        _validated(claims)
+
+    assert str(refused.value) == SUB_NOT_A_USER_ID_MESSAGE
+
+
+def test_missing_iat_is_rejected():
+    claims = _claims_without(IAT_CLAIM)
+
+    with pytest.raises(TokenError) as refused:
+        _validated(claims)
+
+    assert str(refused.value) == MISSING_IAT_MESSAGE
 
 
 def test_missing_email_claim_yields_none_email():
-    kid = lowercase_token()
-    key = _generate_key(kid)
-    jwks = {"keys": [key.as_dict(private=False)]}
-    validator, _fetcher = _make_validator(jwks)
-    now = int(time.time())
-    header = {"alg": _SIGNING_ALGORITHM, "kid": kid}
-    payload = {
-        "iss": AUTHORITY,
-        SUB_CLAIM: SUB,
-        SCOPE_CLAIM: list(SCOPES),
-        IAT_CLAIM: now,
-        "exp": now + new_access_token_lifetime_seconds(),
-    }
-    token = jwt.encode(header, payload, key)
-
-    claims = validator.validate(token)
+    claims = _validated(_claims_without(EMAIL_CLAIM))
 
     assert claims.email is None
 
 
 def test_unknown_kid_triggers_a_refetch_and_succeeds_once_the_key_is_present():
-    old_kid, new_kid = lowercase_token(), lowercase_token()
-    old_key = _generate_key(old_kid)
-    new_key = _generate_key(new_kid)
-    fetcher = FakeFetcher({"keys": [old_key.as_dict(private=False)]})
+    original, rotated = new_signing_key(), new_signing_key()
+    fetcher = FakeFetcher(published(original))
     validator = JwtValidator(AUTHORITY, fetch_json=fetcher)
+    validator.validate(original.sign(_claims()))
+    fetcher.answers[JWKS_URL] = published(original, rotated)
+    fetcher.urls.clear()
 
-    token_old = _sign(old_key, old_kid)
-    validator.validate(token_old)
-    fetch_count_after_first_validate = len(fetcher.urls)
-
-    fetcher.jwks = {"keys": [old_key.as_dict(private=False), new_key.as_dict(private=False)]}
-    token_new = _sign(new_key, new_kid)
-
-    claims = validator.validate(token_new)
+    claims = validator.validate(rotated.sign(_claims()))
 
     assert claims.sub == SUB
-    assert fetcher.urls[fetch_count_after_first_validate:] == [DISCOVERY_URL, JWKS_URL]
+    assert fetcher.urls == [DISCOVERY_URL, JWKS_URL]
 
 
 def test_unknown_kid_still_rejected_after_refetch_if_truly_absent():
-    key = _generate_key(lowercase_token())
-    jwks = {"keys": [key.as_dict(private=False)]}
-    validator, _fetcher = _make_validator(jwks)
-    other_kid = lowercase_token()
-    other_key = _generate_key(other_kid)
-    token = _sign(other_key, other_kid)
+    fetcher = FakeFetcher(published(new_signing_key()))
+    unpublished = new_signing_key()
 
-    with pytest.raises(TokenError):
-        validator.validate(token)
+    with pytest.raises(TokenError) as refused:
+        _validate_through(fetcher, unpublished)
 
-
-def test_parse_scopes_handles_list_string_and_none():
-    first, second = SCOPES
-    assert _parse_scopes([first, second]) == SCOPES
-    assert _parse_scopes(f"{first} {second}") == SCOPES
-    assert _parse_scopes(None) == ()
-    assert _parse_scopes("") == ()
+    assert isinstance(refused.value.__cause__, InvalidKeyIdError)
+    assert fetcher.urls == [DISCOVERY_URL, JWKS_URL, DISCOVERY_URL, JWKS_URL]
 
 
-class FailingFetcher:
-    """A ``fetch_json`` that fails on every call, the way the real one does when Identity is down."""
-
-    def __init__(self, failure: Exception):
-        self.failure = failure
-
-    def __call__(self, url: str) -> dict:
-        raise self.failure
+def _identity_answered_with_its_own_500() -> Exception:
+    return urllib.error.HTTPError(DISCOVERY_URL, HTTPStatus.INTERNAL_SERVER_ERROR, lowercase_token(), {}, None)
 
 
-class KeysetFailsAfterTheFirstFetcher(FakeFetcher):
-    """Serves the JWKS once and then goes down, so the ``force=True`` refetch ``_decode`` performs for an
-    unrecognized ``kid`` is the call that meets the outage."""
-
-    def __init__(self, jwks: dict):
-        super().__init__(jwks)
-        self.keysets_served = 0
-
-    def __call__(self, url: str) -> dict:
-        if url == JWKS_URL:
-            self.keysets_served += 1
-            if self.keysets_served > 1:
-                raise urllib.error.HTTPError(url, HTTPStatus.INTERNAL_SERVER_ERROR, lowercase_token(), {}, None)
-        return super().__call__(url)
+def _identity_was_unreachable() -> Exception:
+    return urllib.error.URLError(lowercase_token())
 
 
-def _validate_a_token_that_would_otherwise_be_valid(fetch_json) -> None:
-    kid = lowercase_token()
-    key = _generate_key(kid)
-    JwtValidator(AUTHORITY, fetch_json=fetch_json).validate(_sign(key, kid))
+def _the_fetch_timed_out() -> Exception:
+    return TimeoutError(lowercase_token())
+
+
+def _identity_answered_with_something_that_is_not_json() -> Exception:
+    return json.JSONDecodeError(lowercase_token(), lowercase_token(), new_positive_count())
 
 
 @pytest.mark.parametrize(
     "failure",
     [
-        pytest.param(
-            urllib.error.HTTPError(DISCOVERY_URL, HTTPStatus.INTERNAL_SERVER_ERROR, lowercase_token(), {}, None),
-            id="identity answered with its own 500",
-        ),
-        pytest.param(urllib.error.URLError(lowercase_token()), id="identity was unreachable"),
-        pytest.param(TimeoutError(lowercase_token()), id="the fetch timed out"),
-        pytest.param(
-            json.JSONDecodeError(lowercase_token(), lowercase_token(), 0),
-            id="identity answered with something that is not json",
-        ),
+        _identity_answered_with_its_own_500,
+        _identity_was_unreachable,
+        _the_fetch_timed_out,
+        _identity_answered_with_something_that_is_not_json,
     ],
+    ids=lambda failure: failure.__name__,
 )
-def test_a_failed_discovery_fetch_is_an_authority_outage_not_a_bad_token(failure):
-    fetcher = FailingFetcher(failure)
+def test_a_failed_discovery_fetch_is_an_authority_outage_not_a_bad_token(failure: Callable[[], Exception]):
+    fetcher, key = FailingFetcher(failure()), new_signing_key()
 
-    with pytest.raises(AuthorityUnavailableError):
-        _validate_a_token_that_would_otherwise_be_valid(fetcher)
+    with pytest.raises(AuthorityUnavailableError) as refused:
+        _validate_through(fetcher, key)
+
+    assert str(refused.value) == AUTHORITY_UNAVAILABLE_DETAIL
 
 
 def test_a_discovery_document_carrying_no_jwks_uri_is_an_authority_outage():
-    def serve_a_body_that_is_not_a_discovery_document(url: str) -> dict:
-        return {}
+    key = new_signing_key()
+    fetcher = FakeFetcher(published(key))
+    del fetcher.answers[DISCOVERY_URL][JWKS_URI_KEY]
 
-    with pytest.raises(AuthorityUnavailableError):
-        _validate_a_token_that_would_otherwise_be_valid(serve_a_body_that_is_not_a_discovery_document)
+    with pytest.raises(AuthorityUnavailableError) as refused:
+        _validate_through(fetcher, key)
+
+    assert isinstance(refused.value.__cause__, KeyError)
 
 
 def test_a_jwks_joserfc_cannot_import_is_an_authority_outage_though_no_fetch_failed():
-    unimportable_jwks = {"keys": [{"kty": lowercase_token()}]}
-    fetcher = FakeFetcher(unimportable_jwks)
+    fetcher, key = FakeFetcher(unimportable_key_set()), new_signing_key()
 
-    with pytest.raises(AuthorityUnavailableError):
-        _validate_a_token_that_would_otherwise_be_valid(fetcher)
+    with pytest.raises(AuthorityUnavailableError) as refused:
+        _validate_through(fetcher, key)
+
+    assert isinstance(refused.value.__cause__, JoseError)
+    assert fetcher.urls == [DISCOVERY_URL, JWKS_URL]
 
 
 def test_an_outage_during_the_kid_refetch_is_an_authority_outage_not_an_unverifiable_token():
-    original_kid = lowercase_token()
-    original_key = _generate_key(original_kid)
-    fetcher = KeysetFailsAfterTheFirstFetcher({"keys": [original_key.as_dict(private=False)]})
+    original, rotated = new_signing_key(), new_signing_key()
+    fetcher = KeySetRefetchFails(published(original), _identity_was_unreachable())
     validator = JwtValidator(AUTHORITY, fetch_json=fetcher)
-    validator.validate(_sign(original_key, original_kid))
+    validator.validate(original.sign(_claims()))
+    token_with_a_kid_the_cache_predates = rotated.sign(_claims())
 
-    rotated_kid = lowercase_token()
-    rotated_key = _generate_key(rotated_kid)
-    token_signed_with_a_kid_the_cache_predates = _sign(rotated_key, rotated_kid)
+    with pytest.raises(AuthorityUnavailableError) as refused:
+        validator.validate(token_with_a_kid_the_cache_predates)
 
-    with pytest.raises(AuthorityUnavailableError):
-        validator.validate(token_signed_with_a_kid_the_cache_predates)
-
-    assert fetcher.keysets_served > 1, "the outage must have fallen on the refetch, not on the first fetch"
+    assert refused.value.__cause__ is fetcher.failure
 
 
 def test_an_authority_outage_is_not_a_token_error_and_not_a_jose_error():

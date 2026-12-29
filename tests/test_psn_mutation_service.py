@@ -1,9 +1,6 @@
-"""Tests for MutationService, using hand-written fake session/repository (no network, no credentials).
-
-Ported from ``psnpy``'s ``test_mutations.py``, split to the actual-mutation subset.
-"""
-
 from __future__ import annotations
+
+from datetime import UTC, datetime
 
 import pytest
 
@@ -22,7 +19,9 @@ from curator.psn.mutation_service import (
     GROUP_NAME_KEY,
     INVITEES_KEY,
     MESSAGE_UID_KEY,
+    MILLIS_PER_SECOND,
     NO_FRIEND_RELATION,
+    NO_PENDING_REQUEST_MESSAGE,
     VALUE_KEY,
     MutationService,
     group_invitees_url,
@@ -30,7 +29,7 @@ from curator.psn.mutation_service import (
     group_url,
     groups_url,
 )
-from curator.psn.safety import CHAT_WRITES, FRIEND_WRITES, MutationGuard
+from curator.psn.safety import CHAT_WRITES, FRIEND_WRITES, NO_LINKED_ACCOUNT_MESSAGE, MutationGuard
 from curator.psn.social_client import (
     FRIEND_RELATION_KEY,
     GROUP_ID_KEY,
@@ -41,7 +40,7 @@ from curator.psn.social_client import (
     my_chat_groups_url,
     received_requests_url,
 )
-from test_values import (
+from curator.testing.generated import (
     lowercase_token,
     new_account_id,
     new_game_title,
@@ -62,9 +61,6 @@ class FakeResponse:
 
 
 class FakeSession:
-    """Answers by exact URL. The caller's own account resolves through ``whoami``'s three reads, and every
-    online id in ``account_ids_by_online_id`` resolves to its account id through the legacy profile."""
-
     def __init__(self, *, own_account_id=None, account_ids_by_online_id=None, routes=None):
         self.own_account_id = own_account_id or new_account_id()
         own_online_id = new_online_id()
@@ -113,7 +109,7 @@ class FakePinnedAccountRepository:
         return None
 
     async def pin(self, identity_sub, psn_account_id):
-        raise AssertionError("mutations never pin a test account")
+        raise AssertionError
 
 
 class FakeLink:
@@ -191,9 +187,10 @@ async def test_mutation_rejected_when_no_psn_account_is_linked():
     service = _guarded(session, None)
     invitee_account_id = new_account_id()
 
-    with pytest.raises(MutationNotAllowedError, match="No PSN account is linked"):
+    with pytest.raises(MutationNotAllowedError) as refused:
         await service.create_group(account_ids=[invitee_account_id])
 
+    assert str(refused.value) == NO_LINKED_ACCOUNT_MESSAGE
     assert session.post_calls == []
 
 
@@ -219,14 +216,17 @@ async def test_rename_group_sends_patch():
 
 async def test_send_message_maps_response():
     message_uid = new_opaque_token()
-    created_at = new_utc_instant().replace(microsecond=0)
+    created_epoch_seconds = int(new_utc_instant().timestamp())
     session = FakeSession()
-    session.post_response = {MESSAGE_UID_KEY: message_uid, CREATED_TIMESTAMP_KEY: int(created_at.timestamp()) * 1000}
+    session.post_response = {
+        MESSAGE_UID_KEY: message_uid,
+        CREATED_TIMESTAMP_KEY: created_epoch_seconds * MILLIS_PER_SECOND,
+    }
 
     sent = await _service(session).send_message(new_group_id(), lowercase_token())
 
     assert sent.message_uid == message_uid
-    assert sent.created_at == created_at.isoformat()
+    assert sent.created_at == datetime.fromtimestamp(created_epoch_seconds, tz=UTC).isoformat()
 
 
 async def test_invite_to_group_posts_the_resolved_account_ids_to_the_named_group():
@@ -240,7 +240,6 @@ async def test_invite_to_group_posts_the_resolved_account_ids_to_the_named_group
 
 
 async def test_invite_to_group_returns_the_group_psn_put_the_invitee_in():
-    """Recorded live: inviting into a DM answered with a different, newly allocated groupId."""
     allocated_group_id = new_group_id()
     session = FakeSession()
     session.post_response = {GROUP_ID_KEY: allocated_group_id}
@@ -297,9 +296,10 @@ async def test_accepting_with_no_pending_request_raises_and_puts_nothing():
     service = _service(session)
     requester_online_id = new_online_id()
 
-    with pytest.raises(NoPendingFriendRequestError):
+    with pytest.raises(NoPendingFriendRequestError) as refused:
         await service.accept_friend_request(requester_online_id)
 
+    assert str(refused.value) == NO_PENDING_REQUEST_MESSAGE.format(requester_online_id)
     assert session.put_calls == []
 
 

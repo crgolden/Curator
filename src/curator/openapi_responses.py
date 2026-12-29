@@ -1,27 +1,87 @@
 from __future__ import annotations
 
 from http import HTTPStatus
-from typing import Any
+from typing import Any, Final
+
+from pydantic import BaseModel
 
 OpenApiResponse = dict[str, Any]
 OpenApiResponses = dict[int | str, OpenApiResponse]
 
-
-def _response(status_code: int) -> OpenApiResponse:
-    return {"description": HTTPStatus(status_code).phrase}
+DESCRIPTION_KEY: Final = "description"
 
 
-BAD_REQUEST_RESPONSE = _response(400)
-UNAUTHORIZED_RESPONSE = _response(401)
-FORBIDDEN_RESPONSE = _response(403)
-NOT_FOUND_RESPONSE = _response(404)
-CONFLICT_RESPONSE = _response(409)
-UNPROCESSABLE_RESPONSE = _response(422)
-BAD_GATEWAY_RESPONSE = _response(502)
-SERVICE_UNAVAILABLE_RESPONSE = _response(503)
+class ErrorResponse(BaseModel):
+    detail: Any
 
-BEARER_ERROR_RESPONSES: OpenApiResponses = {
-    401: UNAUTHORIZED_RESPONSE,
-    403: FORBIDDEN_RESPONSE,
-    503: SERVICE_UNAVAILABLE_RESPONSE,
+
+def _response(status_code: HTTPStatus) -> OpenApiResponse:
+    return {DESCRIPTION_KEY: status_code.phrase}
+
+
+BAD_REQUEST_RESPONSE: Final = _response(HTTPStatus.BAD_REQUEST)
+UNAUTHORIZED_RESPONSE: Final = _response(HTTPStatus.UNAUTHORIZED)
+FORBIDDEN_RESPONSE: Final = _response(HTTPStatus.FORBIDDEN)
+NOT_FOUND_RESPONSE: Final = _response(HTTPStatus.NOT_FOUND)
+CONFLICT_RESPONSE: Final = _response(HTTPStatus.CONFLICT)
+UNPROCESSABLE_RESPONSE: Final = _response(HTTPStatus.UNPROCESSABLE_ENTITY)
+BAD_GATEWAY_RESPONSE: Final = _response(HTTPStatus.BAD_GATEWAY)
+SERVICE_UNAVAILABLE_RESPONSE: Final = _response(HTTPStatus.SERVICE_UNAVAILABLE)
+
+BEARER_ERROR_RESPONSES: Final[OpenApiResponses] = {
+    HTTPStatus.UNAUTHORIZED: UNAUTHORIZED_RESPONSE,
+    HTTPStatus.FORBIDDEN: FORBIDDEN_RESPONSE,
+    HTTPStatus.SERVICE_UNAVAILABLE: SERVICE_UNAVAILABLE_RESPONSE,
 }
+BAD_REQUEST_RESPONSES: Final[OpenApiResponses] = {
+    **BEARER_ERROR_RESPONSES,
+    HTTPStatus.BAD_REQUEST: BAD_REQUEST_RESPONSE,
+}
+NOT_FOUND_RESPONSES: Final[OpenApiResponses] = {
+    **BEARER_ERROR_RESPONSES,
+    HTTPStatus.NOT_FOUND: NOT_FOUND_RESPONSE,
+}
+UNPROCESSABLE_RESPONSES: Final[OpenApiResponses] = {
+    **BEARER_ERROR_RESPONSES,
+    HTTPStatus.UNPROCESSABLE_ENTITY: UNPROCESSABLE_RESPONSE,
+}
+BAD_GATEWAY_RESPONSES: Final[OpenApiResponses] = {
+    **BEARER_ERROR_RESPONSES,
+    HTTPStatus.BAD_GATEWAY: BAD_GATEWAY_RESPONSE,
+}
+BAD_REQUEST_OR_NOT_FOUND_RESPONSES: Final[OpenApiResponses] = {
+    **BEARER_ERROR_RESPONSES,
+    HTTPStatus.BAD_REQUEST: BAD_REQUEST_RESPONSE,
+    HTTPStatus.NOT_FOUND: NOT_FOUND_RESPONSE,
+}
+BAD_REQUEST_OR_CONFLICT_RESPONSES: Final[OpenApiResponses] = {
+    **BEARER_ERROR_RESPONSES,
+    HTTPStatus.BAD_REQUEST: BAD_REQUEST_RESPONSE,
+    HTTPStatus.CONFLICT: CONFLICT_RESPONSE,
+}
+NOT_FOUND_OR_CONFLICT_RESPONSES: Final[OpenApiResponses] = {
+    **BEARER_ERROR_RESPONSES,
+    HTTPStatus.NOT_FOUND: NOT_FOUND_RESPONSE,
+    HTTPStatus.CONFLICT: CONFLICT_RESPONSE,
+}
+NOT_FOUND_OR_UNPROCESSABLE_RESPONSES: Final[OpenApiResponses] = {
+    **BEARER_ERROR_RESPONSES,
+    HTTPStatus.NOT_FOUND: NOT_FOUND_RESPONSE,
+    HTTPStatus.UNPROCESSABLE_ENTITY: UNPROCESSABLE_RESPONSE,
+}
+BAD_REQUEST_OR_NOT_FOUND_OR_CONFLICT_RESPONSES: Final[OpenApiResponses] = {
+    **BEARER_ERROR_RESPONSES,
+    HTTPStatus.BAD_REQUEST: BAD_REQUEST_RESPONSE,
+    HTTPStatus.NOT_FOUND: NOT_FOUND_RESPONSE,
+    HTTPStatus.CONFLICT: CONFLICT_RESPONSE,
+}
+NOT_FOUND_OR_CONFLICT_OR_UNPROCESSABLE_RESPONSES: Final[OpenApiResponses] = {
+    **BEARER_ERROR_RESPONSES,
+    HTTPStatus.NOT_FOUND: NOT_FOUND_RESPONSE,
+    HTTPStatus.CONFLICT: CONFLICT_RESPONSE,
+    HTTPStatus.UNPROCESSABLE_ENTITY: UNPROCESSABLE_RESPONSE,
+}
+
+
+def error_detail(body: object) -> Any:
+    return ErrorResponse.model_validate(body).detail

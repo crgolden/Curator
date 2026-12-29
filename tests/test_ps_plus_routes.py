@@ -1,9 +1,8 @@
-"""Tests for GET /me/ps-plus-rotation and its summary, using create_app() with a fake PsPlusRepository."""
-
 from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime
+from http import HTTPStatus
 
 from fastapi.testclient import TestClient
 
@@ -16,6 +15,7 @@ from curator.catalog.ps_plus_repository import (
     PsPlusTitle,
 )
 from curator.deps import PREFERENCE_NOT_LINKED_DETAIL
+from curator.openapi_responses import error_detail
 from curator.persistence.crypto import TokenCrypto
 from curator.ps_plus_routes import (
     PsPlusCategoryResponse,
@@ -23,18 +23,8 @@ from curator.ps_plus_routes import (
     PsPlusRotationSummaryResponse,
     PsPlusTitleResponse,
 )
-from curator.psn.title_platform import PS4
-from test_routes import (
-    FakeAgentFactory,
-    FakeRepository,
-    FakeTokenValidator,
-    _bearer,
-    _claims,
-    _make_settings,
-    _path,
-    _seed_link,
-)
-from test_values import (
+from curator.psn.title_platform import ConsolePlatform
+from curator.testing.generated import (
     new_category_id,
     new_game_id,
     new_game_title,
@@ -46,6 +36,16 @@ from test_values import (
     new_small_count,
     new_store_product_id,
     new_utc_instant,
+)
+from test_routes import (
+    FakeAgentFactory,
+    FakeRepository,
+    FakeTokenValidator,
+    _bearer,
+    _claims,
+    _make_settings,
+    _path,
+    _seed_link,
 )
 
 TOKEN = new_opaque_token()
@@ -59,7 +59,7 @@ def _title() -> PsPlusTitle:
         game_id=new_game_id(),
         title=new_game_title(),
         tier=new_ps_plus_tier(),
-        platforms=(PS4,),
+        platforms=(ConsolePlatform.PS4,),
         cover_image_url=None,
         store_product_id=new_store_product_id(),
         since_at=_WALKED_AT,
@@ -123,8 +123,8 @@ def test_the_report_needs_a_psn_link():
 
     response = client.get(_path(client, ps_plus_routes.get_ps_plus_rotation), headers=_bearer(TOKEN))
 
-    assert response.status_code == 404
-    assert response.json()["detail"] == PREFERENCE_NOT_LINKED_DETAIL
+    assert response.status_code == HTTPStatus.NOT_FOUND
+    assert error_detail(response.json()) == PREFERENCE_NOT_LINKED_DETAIL
 
 
 def test_the_report_carries_every_list_and_the_category_walk_state():
@@ -153,7 +153,7 @@ def test_the_report_carries_every_list_and_the_category_walk_state():
 
     response = client.get(_path(client, ps_plus_routes.get_ps_plus_rotation), headers=_bearer(TOKEN))
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     assert PsPlusRotationResponse.model_validate(response.json()) == PsPlusRotationResponse(
         catalog_walked_at=_WALKED_AT,
         since=None,
@@ -177,7 +177,7 @@ def test_the_summary_carries_only_the_two_actionable_counts():
 
     response = client.get(_path(client, ps_plus_routes.get_ps_plus_rotation_summary), headers=_bearer(TOKEN))
 
-    assert response.status_code == 200
+    assert response.status_code == HTTPStatus.OK
     assert PsPlusRotationSummaryResponse.model_validate(response.json()) == PsPlusRotationSummaryResponse(
         catalog_walked_at=summary.catalog_walked_at, unclaimed=summary.unclaimed, leaving=summary.leaving
     )
@@ -191,8 +191,8 @@ def test_the_summary_needs_a_psn_link():
 
     response = client.get(_path(client, ps_plus_routes.get_ps_plus_rotation_summary), headers=_bearer(TOKEN))
 
-    assert response.status_code == 404
-    assert response.json()["detail"] == PREFERENCE_NOT_LINKED_DETAIL
+    assert response.status_code == HTTPStatus.NOT_FOUND
+    assert error_detail(response.json()) == PREFERENCE_NOT_LINKED_DETAIL
 
 
 def test_the_scheduler_is_constructed():
@@ -207,13 +207,10 @@ def test_the_lifespan_starts_the_scheduler_and_stops_it_on_shutdown():
     client, _validator = _build(FakePsPlusRepository())
     scheduler = client.app.state.ps_plus_walk_scheduler
 
-    assert scheduler._task is None, "nothing may start before the lifespan runs"
+    assert scheduler._task is None
 
     with client:
         started = scheduler._task
 
-    assert started is not None, (
-        "the weekly walk only happens if the lifespan starts the scheduler; "
-        "constructing it and publishing it on app.state does nothing on its own"
-    )
-    assert scheduler._task is None, "shutdown must cancel the task rather than leave it running"
+    assert started is not None
+    assert scheduler._task is None

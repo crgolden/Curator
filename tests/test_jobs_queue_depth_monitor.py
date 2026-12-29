@@ -1,44 +1,39 @@
-"""Tests for QueueDepthMonitor, using a hand-written fake Service Bus administration client (no real
-Azure connection)."""
-
 from __future__ import annotations
 
 import asyncio
 import threading
+from typing import NamedTuple
 
 import pytest
 
 from curator import telemetry
 from curator.jobs.queue_depth_monitor import QueueDepthMonitor
-from test_values import lowercase_token
+from curator.testing.generated import lowercase_token, new_positive_count
 
 
-class FakeRuntimeProperties:
-    def __init__(self, active_message_count, dead_letter_message_count):
-        self.active_message_count = active_message_count
-        self.dead_letter_message_count = dead_letter_message_count
+class _Depth(NamedTuple):
+    active_message_count: int | None
+    dead_letter_message_count: int | None
 
 
-class FakeAdminClient:
-    """Stands in for azure.servicebus.management.ServiceBusAdministrationClient's sync admin surface."""
+def _new_depth() -> _Depth:
+    return _Depth(new_positive_count(), new_positive_count())
 
-    def __init__(self, properties_by_queue=None, *, raises_for=()):
-        self._properties_by_queue = properties_by_queue or {}
-        self._raises_for = set(raises_for)
+
+class _FakeAdminClient:
+    def __init__(self, depth_by_queue: dict[str, _Depth]) -> None:
+        self._depth_by_queue = depth_by_queue
         self.calls: list[str] = []
         self.polled = threading.Event()
 
-    def get_queue_runtime_properties(self, queue_name, **kwargs):
+    def get_queue_runtime_properties(self, queue_name: str, **_options: object) -> _Depth:
         self.calls.append(queue_name)
         self.polled.set()
-        if queue_name in self._raises_for:
-            raise RuntimeError(f"admin API unavailable for {queue_name}")
-        return self._properties_by_queue[queue_name]
+        return self._depth_by_queue[queue_name]
 
 
 @pytest.fixture(autouse=True)
 def _clear_queue_depth_gauges():
-    """Every test starts from a clean slate -- these gauges are module-level state shared process-wide."""
     telemetry._QUEUE_ACTIVE_COUNTS.clear()
     telemetry._QUEUE_DEAD_LETTER_COUNTS.clear()
     yield
@@ -46,46 +41,39 @@ def _clear_queue_depth_gauges():
     telemetry._QUEUE_DEAD_LETTER_COUNTS.clear()
 
 
-_POLL_INTERVAL_SECONDS = 0.01
-
-FIRST_QUEUE = lowercase_token()
-SECOND_QUEUE = lowercase_token()
-
-
 async def test_poll_once_records_active_and_dead_letter_counts_per_queue():
-    admin_client = FakeAdminClient(
-        {
-            FIRST_QUEUE: FakeRuntimeProperties(active_message_count=2, dead_letter_message_count=1),
-            SECOND_QUEUE: FakeRuntimeProperties(active_message_count=0, dead_letter_message_count=0),
-        }
-    )
-    monitor = QueueDepthMonitor(admin_client, [FIRST_QUEUE, SECOND_QUEUE])
+    first_queue, second_queue = lowercase_token(), lowercase_token()
+    first, second = _new_depth(), _new_depth()
+    admin_client = _FakeAdminClient({first_queue: first, second_queue: second})
+    monitor = QueueDepthMonitor(admin_client, [first_queue, second_queue])
 
     await monitor.poll_once()
 
-    assert telemetry._QUEUE_ACTIVE_COUNTS == {FIRST_QUEUE: 2, SECOND_QUEUE: 0}
-    assert telemetry._QUEUE_DEAD_LETTER_COUNTS == {FIRST_QUEUE: 1, SECOND_QUEUE: 0}
+    active = dict(telemetry._QUEUE_ACTIVE_COUNTS)
+    dead_letter = dict(telemetry._QUEUE_DEAD_LETTER_COUNTS)
+    assert active == {first_queue: first.active_message_count, second_queue: second.active_message_count}
+    assert dead_letter == {
+        first_queue: first.dead_letter_message_count,
+        second_queue: second.dead_letter_message_count,
+    }
 
 
-async def test_poll_once_continues_past_a_failing_queue():
-    admin_client = FakeAdminClient(
-        {SECOND_QUEUE: FakeRuntimeProperties(active_message_count=5, dead_letter_message_count=0)},
-        raises_for=(FIRST_QUEUE,),
-    )
-    monitor = QueueDepthMonitor(admin_client, [FIRST_QUEUE, SECOND_QUEUE])
+async def test_poll_once_continues_past_a_queue_the_admin_client_refuses():
+    refused_queue, answering_queue = lowercase_token(), lowercase_token()
+    answered = _new_depth()
+    admin_client = _FakeAdminClient({answering_queue: answered})
+    monitor = QueueDepthMonitor(admin_client, [refused_queue, answering_queue])
 
     await monitor.poll_once()
 
-    assert admin_client.calls == [FIRST_QUEUE, SECOND_QUEUE]
-    assert FIRST_QUEUE not in telemetry._QUEUE_ACTIVE_COUNTS
-    assert telemetry._QUEUE_ACTIVE_COUNTS == {SECOND_QUEUE: 5}
+    assert admin_client.calls == [refused_queue, answering_queue]
+    active = dict(telemetry._QUEUE_ACTIVE_COUNTS)
+    assert active == {answering_queue: answered.active_message_count}
 
 
 async def test_poll_once_skips_a_queue_reporting_no_counts():
-    admin_client = FakeAdminClient(
-        {FIRST_QUEUE: FakeRuntimeProperties(active_message_count=None, dead_letter_message_count=None)}
-    )
-    monitor = QueueDepthMonitor(admin_client, [FIRST_QUEUE])
+    queue = lowercase_token()
+    monitor = QueueDepthMonitor(_FakeAdminClient({queue: _Depth(None, None)}), [queue])
 
     await monitor.poll_once()
 
@@ -93,14 +81,14 @@ async def test_poll_once_skips_a_queue_reporting_no_counts():
     assert telemetry._QUEUE_DEAD_LETTER_COUNTS == {}
 
 
-async def test_start_and_stop_manage_the_background_task():
-    admin_client = FakeAdminClient({"q": FakeRuntimeProperties(active_message_count=0, dead_letter_message_count=0)})
-    monitor = QueueDepthMonitor(admin_client, ["q"], poll_interval_seconds=_POLL_INTERVAL_SECONDS)
+async def test_start_polls_in_the_background_until_stopped():
+    queue = lowercase_token()
+    admin_client = _FakeAdminClient({queue: _new_depth()})
+    monitor = QueueDepthMonitor(admin_client, [queue])
 
     monitor.start()
-    assert monitor._task is not None
+    started = monitor.running
     await asyncio.to_thread(admin_client.polled.wait)
-
     await monitor.stop()
-    assert monitor._task is None
-    assert len(admin_client.calls) >= 1
+
+    assert (started, monitor.running) == (True, False)

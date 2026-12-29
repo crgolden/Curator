@@ -1,23 +1,16 @@
-"""Tests for GET /catalog/games, using create_app() with a hand-written fake CatalogRepository.
-
-Reuses test_routes.py's fakes/helpers (FakeRepository, FakeTokenValidator, _claims, _bearer,
-_make_settings) the same way test_authz.py does.
-"""
-
 from __future__ import annotations
 
 import random
 from dataclasses import replace
 from http import HTTPStatus
-from typing import get_args
 
 import httpx
 from fastapi.testclient import TestClient
 
 from curator import catalog_routes
 from curator.app import create_app
-from curator.catalog.content_kind import EVERY_KIND, GAME_KIND
-from curator.catalog.ps_plus_walk_service import CATEGORY_RENAMED, PsPlusWalkProgress
+from curator.catalog.content_kind import CatalogKind, ContentKind
+from curator.catalog.ps_plus_walk_service import PsPlusWalkProgress
 from curator.catalog.repository import (
     GENRE_VOCABULARY_SQL,
     CatalogPage,
@@ -27,9 +20,8 @@ from curator.catalog.repository import (
     GameSummary,
     PublicCollectionSummary,
 )
+from curator.catalog.stopped_reason import WalkStoppedReason
 from curator.catalog.store_backfill_service import (
-    NO_PRODUCTS,
-    PAGE_BUDGET_EXHAUSTED,
     BackfillProgress,
     BackfillSummary,
 )
@@ -50,6 +42,7 @@ from curator.catalog_routes import (
     PsPlusWalkRequest,
     PsPlusWalkResponse,
 )
+from curator.openapi_responses import error_detail
 from curator.persistence.crypto import TokenCrypto
 from curator.psn._graphql import DATA_KEY
 from curator.psn.store_client import (
@@ -73,23 +66,16 @@ from curator.query_params import (
     CATEGORY_ID_PARAM,
     FRANCHISE_PARAM,
     GENRE_PARAM,
+    KIND_PARAM,
     LIMIT_PARAM,
+    NO_OFFSET,
     OFFSET_PARAM,
+    SEARCH_PARAM,
     SORT_DIR_PARAM,
     SORT_PARAM,
+    SortDirection,
 )
-from test_catalog_repository import FakePool
-from test_routes import (
-    FakeAgentFactory,
-    FakeRepository,
-    FakeTokenValidator,
-    _bearer,
-    _claims,
-    _make_settings,
-    _path,
-    _seed_link,
-)
-from test_values import (
+from curator.testing.generated import (
     new_category_id,
     new_definition_id,
     new_endpoint_url,
@@ -113,6 +99,20 @@ from test_values import (
     token_from_first_half_of_alphabet,
     token_from_second_half_of_alphabet,
 )
+from test_catalog_repository import FakePool
+from test_routes import (
+    FakeAgentFactory,
+    FakeRepository,
+    FakeTokenValidator,
+    _bearer,
+    _claims,
+    _make_settings,
+    _path,
+    _seed_link,
+)
+
+NONE_EXCLUDED = 0
+NO_SHORTFALL = 0
 
 
 def _facet_keys() -> tuple[str, ...]:
@@ -124,11 +124,18 @@ def _facet_page(facet_name, keys):
         DATA_KEY: {
             CATEGORY_GRID_RETRIEVE_OPERATION: {
                 PRODUCTS_KEY: [],
-                PAGE_INFO_KEY: {TOTAL_COUNT_KEY: len(keys), OFFSET_KEY: 0, SIZE_KEY: 1, IS_LAST_KEY: False},
+                PAGE_INFO_KEY: {
+                    TOTAL_COUNT_KEY: len(keys),
+                    OFFSET_KEY: NO_OFFSET,
+                    SIZE_KEY: new_positive_count(),
+                    IS_LAST_KEY: False,
+                },
                 FACET_OPTIONS_KEY: [
                     {
                         FACET_NAME_KEY: facet_name,
-                        FACET_VALUES_KEY: [{FACET_VALUE_KEY_KEY: key, FACET_VALUE_COUNT_KEY: 1} for key in keys],
+                        FACET_VALUES_KEY: [
+                            {FACET_VALUE_KEY_KEY: key, FACET_VALUE_COUNT_KEY: new_positive_count()} for key in keys
+                        ],
                     },
                 ],
             }
@@ -152,12 +159,13 @@ def _store_client(payload):
 
 
 class FakeCatalogRepository:
-    def __init__(self, games=None, genres=None, genre_vocabulary=None, excluded_owned=0):
+    def __init__(self, games=None, genres=None, genre_vocabulary=None, excluded_owned=NONE_EXCLUDED):
         self._games = games or []
         self._genres = genres or []
         self._genre_vocabulary = list(genre_vocabulary or [])
         self._excluded_owned = excluded_owned
         self.list_games_calls = []
+        self.exclude_owned_by_calls: list[str | None] = []
         self.get_game_calls = []
         self.kind_calls: list[str | None] = []
         self.sort_calls: list[tuple[str, str]] = []
@@ -179,9 +187,10 @@ class FakeCatalogRepository:
         sort,
         sort_dir,
         limit,
-        offset=0,
+        offset=NO_OFFSET,
     ):
         self.list_games_calls.append((search, franchise, genre, aaa_tier, exclude_owned_by, limit, offset))
+        self.exclude_owned_by_calls.append(exclude_owned_by)
         self.kind_calls.append(kind)
         self.sort_calls.append((sort, sort_dir))
         return CatalogPage(games=self._games, total=len(self._games), excluded_owned=self._excluded_owned)
@@ -307,7 +316,7 @@ def test_exclude_owned_is_ignored_for_an_anonymous_caller_who_has_no_library():
     response = client.get(_path(client, catalog_routes.list_games), params={EXCLUDE_OWNED_PARAM: True})
 
     assert response.status_code == HTTPStatus.OK
-    assert catalog_repository.list_games_calls[0][4] is None
+    assert catalog_repository.exclude_owned_by_calls == [None]
 
 
 def test_exclude_owned_passes_the_callers_sub_so_the_database_does_the_subtraction():
@@ -318,13 +327,10 @@ def test_exclude_owned_passes_the_callers_sub_so_the_database_does_the_subtracti
     response = client.get(_path(client, catalog_routes.list_games), params={EXCLUDE_OWNED_PARAM: True}, headers=headers)
 
     assert response.status_code == HTTPStatus.OK
-    assert catalog_repository.list_games_calls[0][4] == sub
+    assert catalog_repository.exclude_owned_by_calls == [sub]
 
 
 def test_the_response_says_how_many_matches_the_callers_library_removed():
-    """An empty page has two meanings -- no such game, or you already own them all -- and a client that
-    cannot tell them apart has to make a second request and decide for itself, which puts the rule in the
-    browser. The count is the server answering the question."""
     excluded_owned = new_positive_count()
     catalog_repository = FakeCatalogRepository(excluded_owned=excluded_owned)
     client, validator = _build(catalog_repository)
@@ -344,7 +350,7 @@ def test_omitting_exclude_owned_leaves_a_signed_in_browse_unfiltered():
     response = client.get(_path(client, catalog_routes.list_games), headers=headers)
 
     assert response.status_code == HTTPStatus.OK
-    assert catalog_repository.list_games_calls[0][4] is None
+    assert catalog_repository.exclude_owned_by_calls == [None]
 
 
 def test_catalog_carries_ratings_and_the_derived_tier():
@@ -466,9 +472,7 @@ def test_genre_drift_rejects_a_category_that_publishes_no_product_genres_facet()
         headers=_admin(validator),
     )
 
-    assert response.status_code == HTTPStatus.BAD_GATEWAY, (
-        "an empty delta here would read as 'no drift' when nothing was compared"
-    )
+    assert response.status_code == HTTPStatus.BAD_GATEWAY
 
 
 def test_genre_drift_requires_admin_not_merely_a_bearer_token():
@@ -526,7 +530,7 @@ def test_backfill_requires_admin_not_merely_a_bearer_token():
 
 def test_backfill_reports_progress_and_totals():
     finished = _progress(completed=True)
-    unfinished = _progress(completed=False, stopped_reason=PAGE_BUDGET_EXHAUSTED)
+    unfinished = _progress(completed=False, stopped_reason=WalkStoppedReason.PAGE_BUDGET_EXHAUSTED)
     service = FakeBackfillService(BackfillSummary(categories=[finished, unfinished]))
     client, validator = _build(backfill_service=service)
     category_ids = [finished.category_id, unfinished.category_id]
@@ -540,18 +544,25 @@ def test_backfill_reports_progress_and_totals():
 
     assert response.status_code == HTTPStatus.OK
     body = CatalogBackfillResponse.model_validate(response.json())
-    assert body.completed is False, "one unfinished category means the run is unfinished"
+    assert body.completed is False
     assert body.games_created == finished.games_created + unfinished.games_created
     assert body.covers_cached == finished.covers_cached + unfinished.covers_cached
-    assert body.categories[1].stopped_reason == PAGE_BUDGET_EXHAUSTED
-    assert body.categories[1].next_offset == unfinished.next_offset, "the caller resumes from here"
+    assert body.categories[1].stopped_reason == WalkStoppedReason.PAGE_BUDGET_EXHAUSTED
+    assert body.categories[1].next_offset == unfinished.next_offset
     assert service.calls == [(category_ids, max_pages)]
 
 
 def test_an_all_empty_backfill_422s_but_still_returns_what_each_category_did():
-    """A bare detail string tells the caller the request failed and nothing about which id was wrong or
-    how far each walk got. The 422 carries the same per-category rows a 2xx would."""
-    empty = [_progress(products_seen=0, games_created=0, stopped_reason=NO_PRODUCTS) for _ in range(new_small_count())]
+    empty = [
+        BackfillProgress(
+            category_id=new_category_id(),
+            next_offset=new_positive_count(),
+            completed=False,
+            pages_read=new_positive_count(),
+            stopped_reason=WalkStoppedReason.NO_PRODUCTS,
+        )
+        for _ in range(new_small_count())
+    ]
     client, validator = _build(backfill_service=FakeBackfillService(BackfillSummary(categories=empty)))
     category_ids = [progress.category_id for progress in empty]
 
@@ -560,10 +571,10 @@ def test_an_all_empty_backfill_422s_but_still_returns_what_each_category_did():
     )
 
     assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
-    detail = BackfillRejectedDetail.model_validate(response.json()["detail"])
+    detail = BackfillRejectedDetail.model_validate(error_detail(response.json()))
     assert detail.message == ALL_CATEGORIES_EMPTY_MESSAGE
     assert [row.category_id for row in detail.categories] == category_ids
-    assert [row.stopped_reason for row in detail.categories] == [NO_PRODUCTS for _ in empty]
+    assert [row.stopped_reason for row in detail.categories] == [WalkStoppedReason.NO_PRODUCTS for _ in empty]
     assert detail.categories[0].pages_read == empty[0].pages_read
 
 
@@ -694,7 +705,8 @@ def test_backfill_returns_503_when_the_service_was_never_set():
 
 def test_returns_games_from_repository():
     game = _game(franchise=new_game_title(), genre=new_genre_name(), aaa_tier=new_genre_name())
-    client, validator = _build(FakeCatalogRepository(games=[game]))
+    stored = [game]
+    client, validator = _build(FakeCatalogRepository(games=stored))
     headers, _sub = _signed_in(validator)
 
     response = client.get(_path(client, catalog_routes.list_games), headers=headers)
@@ -710,7 +722,7 @@ def test_returns_games_from_repository():
             aaa_tier=game.aaa_tier,
         )
     ]
-    assert body.total == 1
+    assert body.total == len(stored)
 
 
 def test_passes_query_filters_through_to_repository():
@@ -741,9 +753,9 @@ def test_title_search_reaches_the_repository():
     headers, _sub = _signed_in(validator)
     term = new_genre_name()
 
-    client.get(_path(client, catalog_routes.list_games), params={"q": term}, headers=headers)
+    client.get(_path(client, catalog_routes.list_games), params={SEARCH_PARAM: term}, headers=headers)
 
-    assert catalog_repository.list_games_calls == [(term, None, None, None, None, DEFAULT_GAMES_LIMIT, 0)]
+    assert catalog_repository.list_games_calls == [(term, None, None, None, None, DEFAULT_GAMES_LIMIT, NO_OFFSET)]
 
 
 def test_default_pagination():
@@ -753,7 +765,7 @@ def test_default_pagination():
 
     client.get(_path(client, catalog_routes.list_games), headers=headers)
 
-    assert catalog_repository.list_games_calls == [(None, None, None, None, None, DEFAULT_GAMES_LIMIT, 0)]
+    assert catalog_repository.list_games_calls == [(None, None, None, None, None, DEFAULT_GAMES_LIMIT, NO_OFFSET)]
 
 
 def test_browsing_leaves_proven_non_games_out_by_default_and_all_lifts_it():
@@ -763,16 +775,16 @@ def test_browsing_leaves_proven_non_games_out_by_default_and_all_lifts_it():
     path = _path(client, catalog_routes.list_games)
 
     client.get(path)
-    client.get(path, params={"kind": EVERY_KIND})
-    client.get(path, params={"kind": other_kind})
+    client.get(path, params={KIND_PARAM: CatalogKind.ALL})
+    client.get(path, params={KIND_PARAM: other_kind})
 
-    assert catalog_repository.kind_calls == [GAME_KIND, EVERY_KIND, other_kind]
+    assert catalog_repository.kind_calls == [ContentKind.GAME, CatalogKind.ALL, other_kind]
 
 
 def test_browsing_rejects_a_kind_outside_the_vocabulary():
     client, _validator = _build()
 
-    response = client.get(_path(client, catalog_routes.list_games), params={"kind": new_genre_name()})
+    response = client.get(_path(client, catalog_routes.list_games), params={KIND_PARAM: new_genre_name()})
 
     assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
 
@@ -781,8 +793,8 @@ def test_browsing_passes_the_price_sort_through():
     catalog_repository = FakeCatalogRepository()
     client, _validator = _build(catalog_repository)
 
-    sort_field = random.choice(get_args(CatalogSortField))
-    sort_direction = random.choice(("asc", "desc"))
+    sort_field = random.choice(list(CatalogSortField))
+    sort_direction = random.choice(list(SortDirection))
 
     client.get(
         _path(client, catalog_routes.list_games), params={SORT_PARAM: sort_field, SORT_DIR_PARAM: sort_direction}
@@ -794,7 +806,7 @@ def test_browsing_passes_the_price_sort_through():
 def test_browsing_rejects_a_sort_outside_the_allowlist():
     client, _validator = _build()
 
-    response = client.get(_path(client, catalog_routes.list_games), params={"sort": new_genre_name()})
+    response = client.get(_path(client, catalog_routes.list_games), params={SORT_PARAM: new_genre_name()})
 
     assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
 
@@ -811,7 +823,7 @@ def test_a_catalog_row_carries_its_content_kind_and_walked_price():
     priced = _game(content_kind=new_non_game_kind(), price=price)
     client, _validator = _build(FakeCatalogRepository([priced, _game()]))
 
-    body = _games(client.get(_path(client, catalog_routes.list_games), params={"kind": EVERY_KIND}))
+    body = _games(client.get(_path(client, catalog_routes.list_games), params={KIND_PARAM: CatalogKind.ALL}))
 
     assert body.games[0].content_kind == priced.content_kind
     assert body.games[0].price is not None
@@ -838,7 +850,7 @@ def test_the_public_collections_of_a_game_need_no_token_and_list_what_the_reposi
 
     assert response.status_code == HTTPStatus.OK
     body = GameCollectionsResponse.model_validate(response.json())
-    assert body.total == 1
+    assert body.total == len(catalog_repository.public_collections)
     assert body.collections[0].share_slug == listed.share_slug
     assert body.collections[0].item_count == listed.item_count
     assert catalog_repository.collections_calls == [(game_id, PUBLIC_COLLECTIONS_LIMIT)]
@@ -901,7 +913,7 @@ def test_the_ps_plus_walk_reports_the_coverage_shortfall_that_decides_departures
 
     assert response.status_code == HTTPStatus.OK
     body = PsPlusWalkResponse.model_validate(response.json())
-    assert [row.coverage_shortfall for row in body.categories] == [0, shortfall]
+    assert [row.coverage_shortfall for row in body.categories] == [NO_SHORTFALL, shortfall]
     assert body.categories[1].tier == short.tier
     assert service.calls == [max_pages]
 
@@ -930,7 +942,7 @@ def test_the_ps_plus_walk_returns_503_when_the_walk_service_was_never_set():
 
 def test_the_ps_plus_walk_reports_a_renamed_category_as_stopped():
     service = FakePsPlusWalkService(
-        [_ps_plus_progress(stopped_reason=CATEGORY_RENAMED, completed=False, distinct_products=0)]
+        [_ps_plus_progress(stopped_reason=WalkStoppedReason.CATEGORY_RENAMED, completed=False)]
     )
     client, validator = _build()
     client.app.state.ps_plus_walk_service = service
@@ -940,5 +952,5 @@ def test_the_ps_plus_walk_reports_a_renamed_category_as_stopped():
     )
 
     body = PsPlusWalkResponse.model_validate(response.json())
-    assert body.categories[0].stopped_reason == CATEGORY_RENAMED
+    assert body.categories[0].stopped_reason == WalkStoppedReason.CATEGORY_RENAMED
     assert body.categories[0].completed is False
