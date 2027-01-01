@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from psycopg import AsyncCursor
 from psycopg.types.json import Jsonb
@@ -297,9 +297,8 @@ class PsPlusRepository:
             row = await cur.fetchone()
         if row is None:
             return None
-        started_at: datetime | None
         (started_at,) = row
-        return started_at
+        return cast(datetime | None, started_at)
 
     async def category_states(self) -> list[PsPlusCategoryState]:
         async with self._pool.connection() as conn, conn.cursor() as cur:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields
 from datetime import datetime
-from typing import Final
+from typing import Final, cast
 
 from psycopg_pool import AsyncConnectionPool
 
@@ -76,9 +76,8 @@ class Repository:
             row = await cur.fetchone()
         if row is None:
             return None
-        created_at: datetime
         (created_at,) = row
-        return created_at
+        return cast(datetime, created_at)
 
     async def touch_login(self, sub: str) -> None:
         async with self._pool.connection() as conn, conn.cursor() as cur:
